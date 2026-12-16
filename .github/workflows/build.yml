@@ -5,7 +5,7 @@ on:
     branches:
       - main
       - legacy
-      - dev/*
+      - dev
   workflow_dispatch:
     # 手动触发时可勾选要构建的额外产物，默认都不构建（anland-v5 始终构建）
     inputs:
@@ -120,23 +120,23 @@ jobs:
         run: |
           set -euo pipefail
           # 四个 secret 齐全才算"配置了发布签名"，缺任一个都退回 debug keystore
-          # （不能 exit 1：那样 debug keystore 兜底步骤就没机会跑了）
           if [ -z "${KEYSTORE_BASE64:-}" ] || [ -z "${KEYSTORE_PASSWORD:-}" ] || [ -z "${KEY_ALIAS:-}" ] || [ -z "${KEY_PASSWORD:-}" ]; then
             echo "release keystore 配置不全（KEYSTORE_BASE64 / KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD），退回 debug keystore。"
-            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "configured_keystore=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           KEYSTORE_FILE="$RUNNER_TEMP/keystore.jks"
           # 容忍 secret 里带换行（base64 按行折叠）或 CRLF
           printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_FILE"
           if [ ! -s "$KEYSTORE_FILE" ]; then
-            echo "::error::secrets.KEYSTORE_BASE64 解码后为空，请确认它是 keystore 文件的 base64 编码。"
-            exit 1
+            echo "::error::secrets.KEYSTORE_BASE64 解码后为空，请确认它是 keystore 文件的 base64 编码，退回 debug keystore。"
+            echo "configured_keystore=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           # 提前验证密码/alias 可用，避免等到 gradle 打包时才失败
           keytool -list -keystore "$KEYSTORE_FILE" -storepass "$KEYSTORE_PASSWORD" > /dev/null
           keytool -list -keystore "$KEYSTORE_FILE" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" > /dev/null
-          echo "configured=true" >> "$GITHUB_OUTPUT"
+          echo "configured_keystore=true" >> "$GITHUB_OUTPUT"
           {
             echo "KEYSTORE_FILE=$KEYSTORE_FILE"
             echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
@@ -145,7 +145,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Generate debug keystore
-        if: steps.keystore.outputs.configured != 'true'
+        if: steps.keystore.outputs.configured_keystore != 'true'
         run: |
           mkdir -p $HOME/.android
           keytool -genkeypair -v -keystore $HOME/.android/debug.keystore \
@@ -170,11 +170,9 @@ jobs:
         working-directory: consumers/anland_v5/android_consumer
         run: |
           chmod +x gradlew
-          # Pass signing as project properties on the command line instead of
+          # Pass debug signing as project properties on the command line instead of
           # appending to the tracked gradle.properties, which would dirty the working
           # tree and make the git-derived versionName ("...-dirty") wrong on CI.
-          # KEYSTORE_* 由上面的 "Decode release keystore" 或 "Generate debug keystore"
-          # 写入 $GITHUB_ENV：仓库配了 secrets.KEYSTORE_BASE64 就是发布签名，否则是 debug。
           ./gradlew ${{ matrix.task }} \
             -Pandroid.injected.signing.store.file="$KEYSTORE_FILE" \
             -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
