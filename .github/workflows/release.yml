@@ -271,91 +271,22 @@ jobs:
 
       - name: Create tag and changelog
         env:
-          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          TAG_EXISTS=false
           if git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null; then
-            if [ "$(git rev-parse "refs/tags/${VERSION}^{commit}")" != "$(git rev-parse HEAD)" ]; then
-              echo "::error::tag ${VERSION} 已存在且不指向当前提交，请更新 version.properties 中的版本号"
-              exit 1
-            fi
-            echo "tag ${VERSION} 已存在且指向当前提交，复用该 tag"
-            TAG_EXISTS=true
+            echo "::error::tag ${VERSION} 已存在，请更新 version.properties 中的版本号"
+            exit 1
           fi
-          PREV_TAG=$(git describe --tags --abbrev=0 --exclude "${VERSION}" 2>/dev/null || git rev-list --max-parents=0 HEAD | tail -n 1)
-          export PREV_TAG
-          python3 - <<'PY'
-          import json
-          import os
-          import subprocess
-          import urllib.request
-
-          repo = os.environ["GITHUB_REPOSITORY"]
-          token = os.environ["GH_TOKEN"]
-          prev_tag = os.environ["PREV_TAG"]
-          version = os.environ["VERSION"]
-
-          def git(*args):
-              return subprocess.check_output(["git", *args], text=True).strip()
-
-          def api(path):
-              req = urllib.request.Request(
-                  f"https://api.github.com/repos/{repo}/{path}",
-                  headers={
-                      "Accept": "application/vnd.github+json",
-                      "Authorization": f"Bearer {token}",
-                      "X-GitHub-Api-Version": "2022-11-28",
-                      "User-Agent": "anland-release-notes",
-                  },
-              )
-              with urllib.request.urlopen(req, timeout=30) as resp:
-                  return json.load(resp)
-
-          commits = [
-              line.split("\t")
-              for line in git(
-                  "log", "--reverse", "--no-merges",
-                  "--pretty=format:%H%x09%s%x09%an", f"{prev_tag}..HEAD",
-              ).splitlines()
-              if line
-          ]
-
-          lines = []
-          seen = set()
-          for sha, subject, author in commits:
-              try:
-                  prs = api(f"commits/{sha}/pulls")
-              except Exception:
-                  prs = []
-              pr = next((p for p in prs if p.get("merged_at")), prs[0] if prs else None)
-              if pr:
-                  number = pr["number"]
-                  if number in seen:
-                      continue
-                  seen.add(number)
-                  lines.append(f"* {pr['title']} by @{pr['user']['login']} in #{number}")
-                  continue
-              try:
-                  login = (api(f"commits/{sha}").get("author") or {}).get("login")
-              except Exception:
-                  login = None
-              who = f"@{login}" if login else author
-              lines.append(f"* {subject} by {who} ({sha[:7]})")
-
-          body = ["## What's Changed", ""] + (lines or ["* 无新的提交"]) + [
-              "",
-              f"**Full Changelog**: https://github.com/{repo}/compare/{prev_tag}...{version}",
-          ]
-          with open("changelog.md", "w", encoding="utf-8") as f:
-              f.write("\n".join(body) + "\n")
-          PY
-          cat changelog.md >> "$GITHUB_STEP_SUMMARY"
-          if [ "$TAG_EXISTS" != "true" ]; then
-            git tag "${VERSION}"
-            git push origin "refs/tags/${VERSION}"
-          fi
+          PREV_TAG=$(git describe --tags --abbrev=0)
+          {
+            echo "## What's Changed"
+            echo
+            git log --pretty=format:'* %s' "${PREV_TAG}..HEAD"
+            echo
+          } > changelog.md
+          git tag "${VERSION}"
+          git push origin "refs/tags/${VERSION}"
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
