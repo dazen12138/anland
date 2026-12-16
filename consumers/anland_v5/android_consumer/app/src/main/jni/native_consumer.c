@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <android/log.h>
+#include <android/data_space.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <ctype.h>
@@ -8,10 +9,13 @@
 #include <poll.h>
 #include <jni.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -20,6 +24,7 @@
 #include <unistd.h>
 
 #include "anw_hidden.h"
+#include "anland_hdr.h"
 #include "camera_service.h"
 #include "display_consumer.h"
 #include "native_audio.h"
@@ -31,8 +36,8 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
-#define PIXEL_FORMAT_RGBA_8888 1
 #define MAX_COLLECT_BUFS 8
+#define CONNECT_DISPLAY_REJECTED -2
 #define PACING_REPORT_INTERVAL_NS (5ULL * 1000ULL * 1000ULL * 1000ULL)
 
 struct pacing_sample {
@@ -53,14 +58,16 @@ struct consumer_pacing {
 };
 
 /* Saved JVM reference for event-thread JNI callbacks. Process-global (the JVM is);
- * the per-thread env is attached as needed. The activity callback target is
- * per-instance -> consumer_state.clipboard_obj. */
+ * the per-thread env is attached as needed. Callback targets are per instance. */
 static JavaVM *g_jvm = NULL;
 
 /* ANativeWindow hidden-API function pointers: loaded once, read-only afterwards, so
  * safe to share across instances. */
 static struct anw_api api;
-static bool api_loaded = false;
+static int api_status;
+static pthread_once_t api_once = PTHREAD_ONCE_INIT;
+
+static void load_window_api(void) { api_status = anw_api_load(&api); }
 static void on_fallback(void *userdata);
 
 static void on_exit_fallback(void *userdata);
@@ -70,18 +77,27 @@ static void on_exit_fallback(void *userdata);
  * pipeline down and reconnect to the socket path. */
 static void on_control_lost(void *userdata);
 struct consumer_state {
-    pthread_mutex_t lock;
+    bool is_primary;
+    struct consumer_state *direct_parent; /* UI joins this child before destroying the parent */
+    jlong direct_epoch;
+    uint32_t direct_id, direct_serial;
+    bool direct_sent;
+
+    pthread_mutex_t window_lock;
+    pthread_mutex_t ctx_lock; /* publication and interrupt, never held over a join */
     /* Serialises the producer input stream; tablet frames hold it across their
      * four records so the FRAME remains an atomic sample commit. */
     pthread_mutex_t input_lock;
+    bool input_hdr_enabled; /* connected stream mode, guarded by input_lock */
     ANativeWindow *window;
     display_ctx *ctx;
+    /* Both fields are updated under input_lock then ctx_lock. A ctx can reconnect. */
+    uint64_t transport_epoch;
+    bool transport_active;
     pthread_t render_thread;
-    volatile bool running;
-
-    //Note: it is Deamon's Reconnect, not Fallback Flag
-    //Fallback is maintained by display lib, and the consumer should not care about it.
-    volatile bool need_reconnect;
+    atomic_bool running;
+    bool render_joinable;
+    int render_stop_fd;
     /* do_connect() attempts that failed back-to-back. After a few seconds of a
      * daemon that cannot be reached, tell Java -- otherwise the render thread
      * would spin forever on a dead socket path with no ctrl fd to report HUP. */
@@ -97,18 +113,18 @@ struct consumer_state {
 
     int screen_w;
     int screen_h;
+    uint32_t pixel_format;
+    int buffer_turns;
+    bool retained_surface;
+    bool active_hdr_enabled; /* render-thread-owned snapshot, never a live toggle */
 
     // Latest display refresh rate (milli-Hz) reported from Java. Read on
     // (re)connect to seed the producer; updated live by nativeSetRefreshRate.
-    volatile uint32_t refresh_mhz;
+    atomic_uint refresh_mhz;
 
     // Event (output) thread
     pthread_t event_thread;
-    volatile bool event_running;
-    /* True while event_thread holds a started-but-not-yet-joined thread. stop only
-     * signals (never joins -- on_fallback can run ON the event thread); the join is
-     * deferred to the next start_event_thread() (create time), which runs on the
-     * render thread and so cannot self-join. */
+    atomic_bool event_running;
     bool event_thread_joinable;
 
     /* Connection config, set from Java via nativeConfigure() and read on each
@@ -116,6 +132,10 @@ struct consumer_state {
     pthread_mutex_t cfg_lock;
     char cfg_socket_path[256];
     bool cfg_use_root;
+    bool cfg_hdr_enabled;
+    bool cfg_hdr10_supported;
+    int cfg_hdr_sdr_white_nits;
+    int cfg_hdr_content_gain_percent;
     char cfg_helper_path[512];
     char cfg_bridge_path[512];
     int  cfg_custom_width;
@@ -133,23 +153,14 @@ struct consumer_state {
     int topapp_run_mode;
     char topapp_run_stops[192];
 
-    /* Foreground-scheduling state, serialized by topapp_lock. topapp_root_pid
-     * is the HOST pid of the producer's session tree root (find_tree_root via
-     * UNIX_DIAG): mode 2 promotes its whole tree, mode 1 uses it both as the
-     * namespace anchor for the O(1) "set" switches and as the restore root --
-     * on disconnect/fallback the whole tree goes back to the root cgroups in
-     * one sweep, covering every pid mode 1 boosted. Written by the topapp_*
-     * helpers / the event thread's scheduling handler from arbitrary
-     * threads. */
-    pthread_mutex_t topapp_lock;
+    /* Set before starting the event worker and restored after it is joined. */
     pid_t topapp_root_pid;
 
     /* Pointer-motion delta tracking (per-instance). */
     bool  motion_has_last;
     float motion_last_x, motion_last_y;
 
-    /* Clipboard callback target: the Java object whose nativeSetClipboardText /
-     * nativeClipListening / nativeClipboardSync the event thread calls (per-instance). */
+    /* Per-instance Java clipboard callback target. */
     jobject clipboard_obj;
 
     /* Owning MainActivity: on_fallback() calls its onFallback() when the display lib
@@ -168,6 +179,60 @@ struct consumer_state {
 static void topapp_handle_scheduling_event(struct consumer_state *s,
                                            const struct OutputEvent *event);
 
+static bool clear_jni_exception(JNIEnv *env)
+{
+    if (!(*env)->ExceptionCheck(env))
+        return false;
+    (*env)->ExceptionDescribe(env);
+    (*env)->ExceptionClear(env);
+    return true;
+}
+
+static jmethodID callback_method(JNIEnv *env, jobject target, const char *name,
+                                 const char *signature)
+{
+    if (!target)
+        return NULL;
+    jclass cls = (*env)->GetObjectClass(env, target);
+    jmethodID method = cls ? (*env)->GetMethodID(env, cls, name, signature) : NULL;
+    if (cls)
+        (*env)->DeleteLocalRef(env, cls);
+    return clear_jni_exception(env) ? NULL : method;
+}
+
+static void call_display_error(JNIEnv *env, jobject activity, int error)
+{
+    jmethodID method = callback_method(env, activity, "onDisplayError", "(I)V");
+    if (method) {
+        (*env)->CallVoidMethod(env, activity, method, (jint)error);
+        clear_jni_exception(env);
+    }
+}
+
+static void set_clip_transport(JNIEnv *env, jobject clipboard, jlong epoch)
+{
+    jmethodID method = callback_method(env, clipboard, "nativeClipTransport", "(J)V");
+    if (method) {
+        (*env)->CallVoidMethod(env, clipboard, method, epoch);
+        clear_jni_exception(env);
+    }
+}
+
+static int reject_display(struct consumer_state *s, int error)
+{
+    if (error == 3)
+        LOGE("Could not apply projection buffer rotation");
+    else
+        LOGE("HDR connection rejected (error=%d)", error);
+    JNIEnv *env = NULL;
+    if (!s->direct_parent && s->running && g_jvm &&
+            (*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) == 0) {
+        call_display_error(env, s->activity_obj, error);
+        (*g_jvm)->DetachCurrentThread(g_jvm);
+    }
+    return CONNECT_DISPLAY_REJECTED;
+}
+
 static int send_input_event(struct consumer_state *s, const struct InputEvent *event)
 {
     pthread_mutex_lock(&s->input_lock);
@@ -183,6 +248,51 @@ static int send_input_payload(struct consumer_state *s, const struct InputEvent 
     int rc = s->ctx ? push_input_event_with_length(s->ctx, event, payload, size) : 0;
     pthread_mutex_unlock(&s->input_lock);
     return rc;
+}
+
+/* Caller holds input_lock. Read the latest preference only after acquiring that
+ * lock: reconnect and live updates cannot send an older saved value last. No
+ * path holds cfg_lock while acquiring input_lock. */
+static void send_hdr_sdr_white_locked(struct consumer_state *s)
+{
+    if (!s->ctx || !s->input_hdr_enabled)
+        return;
+    pthread_mutex_lock(&s->cfg_lock);
+    int nits = s->cfg_hdr_sdr_white_nits;
+    pthread_mutex_unlock(&s->cfg_lock);
+    struct InputEvent event = {
+        .type = INPUT_TYPE_ACTION,
+        .input_action = {
+            .action = ANLAND_HDR_ACTION_SDR_WHITE,
+            .value = nits,
+        },
+    };
+    if (push_input_event(s->ctx, &event) < 0)
+        LOGE("could not send HDR SDR reference white: %d nit", nits);
+}
+
+static void send_hdr_content_gain_locked(struct consumer_state *s)
+{
+    if (!s->ctx || !s->input_hdr_enabled)
+        return;
+    pthread_mutex_lock(&s->cfg_lock);
+    int percent = s->cfg_hdr_content_gain_percent;
+    pthread_mutex_unlock(&s->cfg_lock);
+    struct InputEvent event = {
+        .type = INPUT_TYPE_ACTION,
+        .input_action = {
+            .action = ANLAND_HDR_ACTION_CONTENT_GAIN,
+            .value = percent,
+        },
+    };
+    if (push_input_event(s->ctx, &event) < 0)
+        LOGE("could not send HDR content gain: %d percent", percent);
+}
+
+static void send_hdr_controls_locked(struct consumer_state *s)
+{
+    send_hdr_sdr_white_locked(s);
+    send_hdr_content_gain_locked(s);
 }
 
 static uint64_t monotonic_now_ns(void)
@@ -246,11 +356,65 @@ static void pacing_report_if_due(struct consumer_state *s, uint64_t now_ns)
     s->pacing.interval_start_ns = now_ns;
 }
 
+/* Disconnect is allowed to wake a blocked dequeue. Hold a buffer reference
+ * across processing and serialize submission with that disconnect. */
+static int dequeue_surface_buffer(struct consumer_state *s, ANativeWindowBuffer **buffer,
+                                  int *fence)
+{
+    int result = s->running ? api.dequeueBuffer(s->window, buffer, fence) : -ECANCELED;
+    pthread_mutex_lock(&s->window_lock);
+    if (result == 0 && *buffer && s->running) {
+        (*buffer)->common.incRef(&(*buffer)->common);
+    } else {
+        if (*fence >= 0)
+            close(*fence);
+        *fence = -1;
+        *buffer = NULL;
+        if (result == 0)
+            result = -ECANCELED;
+    }
+    pthread_mutex_unlock(&s->window_lock);
+    return result;
+}
+
+static int submit_surface_buffer(struct consumer_state *s, ANativeWindowBuffer *buffer,
+                                 int fence, bool queue)
+{
+    pthread_mutex_lock(&s->window_lock);
+    int result = -ECANCELED;
+    if (s->running)
+        result = queue ? api.queueBuffer(s->window, buffer, fence)
+                       : api.cancelBuffer(s->window, buffer, fence);
+    else if (fence >= 0)
+        close(fence);
+    pthread_mutex_unlock(&s->window_lock);
+    buffer->common.decRef(&buffer->common);
+    return result;
+}
+
+/* Return false on stop, timeout, or an invalid fence. A negative fd is a
+ * cancellable delay used while reconnecting. */
+static bool wait_for_render_fd(struct consumer_state *s, int fd, int timeout_ms)
+{
+    struct pollfd fds[] = {
+        { .fd = fd, .events = POLLIN },
+        { .fd = s->render_stop_fd, .events = POLLIN },
+    };
+    const uint64_t deadline = monotonic_now_ns() + (uint64_t)timeout_ms * 1000000;
+    int result;
+    do {
+        uint64_t now = monotonic_now_ns();
+        int remaining = now < deadline ? (int)((deadline - now + 999999) / 1000000) : 0;
+        result = poll(fds, 2, remaining);
+    } while (result < 0 && errno == EINTR && monotonic_now_ns() < deadline);
+    return result > 0 && !fds[1].revents && (fds[0].revents & POLLIN);
+}
+
 static int queue_surface_buffer(struct consumer_state *s,
                                 ANativeWindowBuffer *buffer, int fence_fd,
                                 int buffer_index, uint64_t completion_ns)
 {
-    const int rc = api.queueBuffer(s->window, buffer, fence_fd);
+    const int rc = submit_surface_buffer(s, buffer, fence_fd, true);
     const uint64_t queued_ns = monotonic_now_ns();
     if (buffer_index >= 0 && buffer_index < s->buf_count)
         s->buffer_queued_at_ns[buffer_index] = rc == 0 ? queued_ns : 0;
@@ -266,63 +430,50 @@ static int queue_surface_buffer(struct consumer_state *s,
 
 static int collect_dmabufs(struct consumer_state *s)
 {
-    ANativeWindow *win = s->window;
     int target = s->buf_count;
     int found = 0;
 
     LOGI("collecting %d dma-bufs via dequeue/queue", target);
 
-    for (int attempt = 0; attempt < target * 4 && found < target; attempt++) {
+    for (int attempt = 0; s->running && attempt < target * 4 && found < target; attempt++) {
         ANativeWindowBuffer *anb = NULL;
         int fence = -1;
-        if (api.dequeueBuffer(win, &anb, &fence) != 0 || !anb) {
-            LOGE("dequeueBuffer failed on attempt %d", attempt);
-            if (fence >= 0)
-                close(fence);
+        if (dequeue_surface_buffer(s, &anb, &fence) < 0)
             break;
-        }
-        if (fence >= 0)
-            close(fence);   /* enumeration only: no need to wait the fence */
 
         if (!anb->handle || anb->handle->numFds < 1) {
             LOGE("dequeued buffer has no dma-buf handle on attempt %d", attempt);
-            api.cancelBuffer(win, anb, -1);
+            submit_surface_buffer(s, anb, fence, false);
             continue;
         }
-
-        int fd = anb->handle->data[0];   /* first fd backs the dma-buf */
-        int stride = anb->stride, width = anb->width, height = anb->height;
-
-        /* deduplicate by ANativeWindowBuffer pointer (stable per queue slot) */
-        bool dup_found = false;
-        for (int i = 0; i < found; i++) {
-            if (s->buf_anb[i] == anb) {
-                dup_found = true;
-                break;
-            }
+        if ((uint32_t)anb->format != s->pixel_format || anb->stride <= 0) {
+            LOGE("buffer format/stride mismatch: requested=%u actual=%d stride=%d",
+                 s->pixel_format, anb->format, anb->stride);
+            submit_surface_buffer(s, anb, fence, false);
+            break;
         }
 
-        /* post it back so the next dequeue rotates to another slot */
-        api.queueBuffer(win, anb, -1);
+        bool seen = false;
+        for (int i = 0; i < found; i++)
+            seen |= s->buf_anb[i] == anb;
 
-        if (dup_found)
-            continue;
-
-        int dup_fd = dup(fd);
-        if (dup_fd < 0)
-            continue;
-
-        s->buf_anb[found] = anb;
-        s->dmabuf_fds[found] = dup_fd;
-        s->dmabuf_infos[found].stride = stride * 4;
-        s->dmabuf_infos[found].width  = width;
-        s->dmabuf_infos[found].height = height;
-        s->dmabuf_infos[found].format = PIXEL_FORMAT_RGBA_8888;
-        s->dmabuf_infos[found].modifier = 0;
-        s->dmabuf_infos[found].offset = 0;
-        LOGI("  buf[%d]: anb=%p fd=%d dup=%d %dx%d stride=%d",
-             found, (void *)anb, fd, dup_fd, width, height, stride);
-        found++;
+        // Read the handle and geometry while the dequeued buffer is still held.
+        int dmabuf = seen ? -1 : fcntl(anb->handle->data[0], F_DUPFD_CLOEXEC, 0);
+        struct buf_info info = {
+            .stride = anb->stride * 4, .width = anb->width, .height = anb->height,
+            .format = (uint32_t)anb->format,
+        };
+        if (submit_surface_buffer(s, anb, fence, true) != 0) {
+            if (dmabuf >= 0)
+                close(dmabuf);
+            break;
+        }
+        if (dmabuf >= 0) {
+            s->buf_anb[found] = anb;
+            s->dmabuf_fds[found] = dmabuf;
+            s->dmabuf_infos[found] = info;
+            found++;
+        }
     }
 
     if (found < target) {
@@ -331,6 +482,7 @@ static int collect_dmabufs(struct consumer_state *s)
             close(s->dmabuf_fds[i]);
             s->dmabuf_fds[i] = -1;
         }
+        s->buf_count = 0;
         return -1;
     }
 
@@ -355,11 +507,12 @@ static void cleanup_dmabufs(struct consumer_state *s)
  * No-op when disconnected or rate unknown. */
 static void send_refresh_rate(struct consumer_state *s)
 {
-    if (!s->ctx || s->refresh_mhz == 0)
+    uint32_t refresh = s->refresh_mhz;
+    if (refresh == 0)
         return;
     struct InputEvent ev = {
         .type = INPUT_TYPE_DISPLAY_REFRESH,
-        .display = { .refresh_mhz = s->refresh_mhz },
+        .display = { .refresh_mhz = refresh },
     };
     send_input_event(s, &ev);
 }
@@ -379,70 +532,77 @@ static void *event_thread_func(void *arg)
         return NULL;
     }
 
-    /* Find classes/methods once */
-    jclass ctxClass = (*env)->GetObjectClass(env, s->clipboard_obj);
-    jmethodID setClipMethod = (*env)->GetMethodID(env, ctxClass, "nativeSetClipboardText", "(Ljava/lang/String;)V");
-    if (!setClipMethod) {
-        LOGE("event thread: nativeSetClipboardText not found");
-        (*g_jvm)->DetachCurrentThread(g_jvm);
-        return NULL;
-    }
-
-    /* CONSUMER_VAR_* callbacks land on the owning MainActivity (var, value). */
-    jmethodID setVarMethod = NULL;
-    if (s->activity_obj) {
-        jclass actClass = (*env)->GetObjectClass(env, s->activity_obj);
-        setVarMethod = (*env)->GetMethodID(env, actClass, "nativeSetConsumerVar", "(II)V");
-        (*env)->DeleteLocalRef(env, actClass);
-        if (!setVarMethod)
-            LOGE("event thread: nativeSetConsumerVar not found");
-    }
+    jmethodID set_clip = callback_method(env, s->clipboard_obj, "nativeSetClipboardText", "(J[B)V");
+    jmethodID display_capability = callback_method(env, s->activity_obj,
+                                                   "nativeExtendedDisplayAvailable", "(JZ)V");
+    jmethodID display_request = callback_method(env, s->activity_obj,
+                                                "nativeExtendedDisplayRequest", "(JIII)V");
+    jmethodID set_var = callback_method(env, s->activity_obj, "nativeSetConsumerVar", "(II)V");
+    display_ctx *ctx = s->ctx;
+    jlong epoch = (jlong)s->transport_epoch;
 
     while (s->event_running) {
-        if (!s->ctx) {
-            usleep(50000);
-            continue;
-        }
-
         struct OutputEvent ev;
         TracyCZoneN(zPoll, "poll_output_event", 1);
-        int ret = poll_output_event(s->ctx, &ev, 500);
+        int ret = poll_output_event(ctx, &ev, -1);
         TracyCZoneEnd(zPoll);
-        if (ret <= 0) {
-            /* poll_output_event() returns immediately while the display lib is in
-             * fallback; without this sleep a racing event thread would spin at
-             * 100% until the next reconnect. */
-            if (consumer_is_fallback(s->ctx))
-                usleep(50000);
+        if (ret < 0 || !s->event_running)
+            break;
+        if (ret == 0)
             continue;
-        }
 
         if (ev.type == OUTPUT_TYPE_RESOURCES_REQUEST) {
             /* Producer is asking for a service's fds (e.g. camera). The display lib
              * matches the type against the registered services and sends the
              * pre-created fds back over SCM_RIGHTS. */
-            handle_resource_request(s->ctx, &ev);
+            if (ev.resources_request.type == SERVICE_TYPE_DISPLAY) {
+                if (display_request) {
+                    (*env)->CallVoidMethod(env, s->activity_obj, display_request, epoch,
+                                           (jint)ev.resources_request.args[0],
+                                           (jint)ev.resources_request.args[1],
+                                           (jint)ev.resources_request.args[2]);
+                    clear_jni_exception(env);
+                }
+            } else {
+                handle_resource_request(ctx, &ev);
+            }
         } else if (ev.type == OUTPUT_TYPE_CLIPBOARD && ev.clipboard.size > 0) {
-            char *buf = malloc(ev.clipboard.size + 1);
-            if (!buf)
+            uint32_t size = ev.clipboard.size;
+            char *buf = set_clip && size <= INT32_MAX ? malloc(size) : NULL;
+            if (!buf) {
+                handle_unhandled_event(ctx, &ev);
                 continue;
+            }
 
-            if (poll_output_event_extend_data(s->ctx, buf, ev.clipboard.size, 5000) == 1) {
-                buf[ev.clipboard.size] = '\0';
-                jstring jstr = (*env)->NewStringUTF(env, buf);
-                if (jstr) {
-                    (*env)->CallVoidMethod(env, s->clipboard_obj, setClipMethod, jstr);
-                    (*env)->DeleteLocalRef(env, jstr);
+            if (poll_output_event_extend_data(ctx, buf, size, 5000) == 1
+                    && s->event_running) {
+                jbyteArray bytes = (*env)->NewByteArray(env, (jsize)size);
+                if (bytes) {
+                    (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)size, (jbyte *)buf);
+                    if (!clear_jni_exception(env))
+                        (*env)->CallVoidMethod(env, s->clipboard_obj, set_clip, epoch, bytes);
+                    (*env)->DeleteLocalRef(env, bytes);
                 }
             }
+            clear_jni_exception(env);
             free(buf);
         } else if (ev.type == OUTPUT_TYPE_SET_CONSUMER_VAR) {
             /* Producer asserts a transient runtime override. CONSUMER_VAR_CAPTURE_MOUSE
              * forces pointer capture on for Wayland pointer lock (games); 0 releases.
              * Forwarded to MainActivity, which marshals to the UI thread. */
-            if (setVarMethod && s->activity_obj)
-                (*env)->CallVoidMethod(env, s->activity_obj, setVarMethod,
+            if (ev.set_consumer_var.var == CONSUMER_VAR_EXTENDED_DISPLAY) {
+                if (display_capability) {
+                    uint32_t capabilities = ev.set_consumer_var.value;
+                    (*env)->CallVoidMethod(env, s->activity_obj, display_capability,
+                                           capabilities & EXTENDED_DISPLAY_AVAILABLE ? epoch : (jlong)0,
+                                           capabilities & EXTENDED_DISPLAY_HDR10 ? JNI_TRUE : JNI_FALSE);
+                    clear_jni_exception(env);
+                }
+            } else if (set_var) {
+                (*env)->CallVoidMethod(env, s->activity_obj, set_var,
                                        (jint)ev.set_consumer_var.var, (jint)ev.set_consumer_var.value);
+                clear_jni_exception(env);
+            }
         } else if (ev.type == OUTPUT_TYPE_SCHEDULING) {
             topapp_handle_scheduling_event(s, &ev);
         } else {
@@ -468,11 +628,9 @@ static void join_event_thread(struct consumer_state *s)
 
 static void start_event_thread(struct consumer_state *s)
 {
-    if (s->event_running)
+    /* event_thread_func() snapshots s->ctx and polls it for the whole session. */
+    if (!s->running || !s->ctx)
         return;
-    /* Reap the previous stopped-but-unjoined thread before spawning a new one. Runs on
-     * the render thread (on_exit_fallback), so this join can't self-deadlock. */
-    join_event_thread(s);
     s->event_running = true;
     if (pthread_create(&s->event_thread, NULL, event_thread_func, s) == 0)
         s->event_thread_joinable = true;
@@ -482,12 +640,8 @@ static void start_event_thread(struct consumer_state *s)
 
 static void stop_event_thread(struct consumer_state *s)
 {
-    /* Signal only -- do NOT join here. enter_fallback()->on_fallback() can execute on
-     * the event thread itself, so joining would self-deadlock. The handle stays in
-     * event_thread (event_thread_joinable) and is reaped at create time by the next
-     * start_event_thread() (or do_connect's reconnect path, both on the render
-     * thread). */
     s->event_running = false;
+    join_event_thread(s);
 }
 
 /*
@@ -529,6 +683,87 @@ static bool append_quoted(char *out, size_t out_size, size_t *used, const char *
     return true;
 }
 
+struct abandoned_child {
+    pid_t pid;
+    struct abandoned_child *next;
+};
+
+static pthread_mutex_t child_reaper_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct abandoned_child *abandoned_children;
+static bool child_reaper_running;
+
+static void *reap_abandoned_children(void *unused)
+{
+    (void)unused;
+    for (;;) {
+        pthread_mutex_lock(&child_reaper_lock);
+        struct abandoned_child **next = &abandoned_children;
+        while (*next) {
+            struct abandoned_child *child = *next;
+            pid_t result = waitpid(child->pid, NULL, WNOHANG);
+            if (result == child->pid || (result < 0 && errno == ECHILD)) {
+                *next = child->next;
+                free(child);
+            } else {
+                next = &child->next;
+            }
+        }
+        bool pending = abandoned_children != NULL;
+        if (!pending)
+            child_reaper_running = false;
+        pthread_mutex_unlock(&child_reaper_lock);
+        if (!pending)
+            return NULL;
+        sleep(1);
+    }
+}
+
+static void abandon_child(pid_t pid)
+{
+    if (kill(pid, SIGKILL) < 0 && errno != ESRCH)
+        LOGE("root helper: cannot terminate pid %d: %s", (int)pid, strerror(errno));
+    pid_t result = waitpid(pid, NULL, WNOHANG);
+    if (result == pid || (result < 0 && errno == ECHILD))
+        return;
+
+    struct abandoned_child *child = malloc(sizeof(*child));
+    if (!child) {
+        LOGE("root helper: cannot track pid %d for reaping", (int)pid);
+        return;
+    }
+    pthread_mutex_lock(&child_reaper_lock);
+    *child = (struct abandoned_child){ .pid = pid, .next = abandoned_children };
+    abandoned_children = child;
+    if (!child_reaper_running) {
+        pthread_t reaper;
+        if (pthread_create(&reaper, NULL, reap_abandoned_children, NULL) == 0) {
+            child_reaper_running = true;
+            pthread_detach(reaper);
+        } else {
+            LOGE("root helper: cannot start child reaper");
+        }
+    }
+    pthread_mutex_unlock(&child_reaper_lock);
+}
+
+static bool wait_for_child(pid_t pid, int *status, int stop_fd, int timeout_ms)
+{
+    uint64_t deadline = monotonic_now_ns() + (uint64_t)timeout_ms * 1000000;
+    struct pollfd stop = { .fd = stop_fd, .events = POLLIN };
+    for (;;) {
+        pid_t result = waitpid(pid, status, WNOHANG);
+        if (result == pid)
+            return true;
+        if (result < 0 && errno != EINTR)
+            return false;
+        if (monotonic_now_ns() >= deadline || poll(&stop, 1, 10) > 0)
+            break;
+    }
+    // A privileged su may outlive cancellation. Reap it off the stop path.
+    abandon_child(pid);
+    return false;
+}
+
 /*
  * "Connect with root" handshake. The app cannot connect() to a root-owned
  * daemon socket directly, so it listens on a bridge socket, launches the bundled
@@ -536,7 +771,7 @@ static bool append_quoted(char *out, size_t out_size, size_t *used, const char *
  * passes the connected fd back over the bridge. Returns the received fd (caller
  * owns it) or -1 on failure.
  */
-static int recv_fd_via_root_helper(const char *daemon_sock,
+static int recv_fd_via_root_helper(struct consumer_state *s, const char *daemon_sock,
                                    const char *helper_path,
                                    const char *bridge_path)
 {
@@ -547,7 +782,7 @@ static int recv_fd_via_root_helper(const char *daemon_sock,
 
     unlink(bridge_path);
 
-    int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (lfd < 0) {
         LOGE("root helper: socket() failed: %s", strerror(errno));
         return -1;
@@ -600,41 +835,22 @@ static int recv_fd_via_root_helper(const char *daemon_sock,
         _exit(127);   /* su not found / exec failed */
     }
 
-    /* Wait for the helper to connect (root prompt may take a while). Do NOT sit
-     * in a 30 s poll when the helper has already failed: fd_helper connects to
-     * the daemon first and exits without touching the bridge if that fails, so
-     * a dead daemon would otherwise block a stop/reconnect for the full timeout.
-     * Watch the child with WNOHANG alongside the bridge. */
+    /* A root prompt can take a while. Stop can interrupt either bridge wait. */
     int fd = -1;
-    int status = 0;
-    bool reaped = false;
-    struct pollfd pfd = { .fd = lfd, .events = POLLIN };
-    for (int waited_ms = 0; waited_ms < 30000; waited_ms += 100) {
-        if (poll(&pfd, 1, 100) > 0 && (pfd.revents & POLLIN)) {
-            int cfd = accept(lfd, NULL, NULL);
-            if (cfd >= 0) {
-                char b;
-                int got = 0;
-                if (recv_fds(cfd, &b, 1, &fd, 1, &got) < 0 || got < 1)
-                    fd = -1;
-                close(cfd);
+    if (wait_for_render_fd(s, lfd, 30000)) {
+        int cfd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
+        if (cfd >= 0) {
+            if (wait_for_render_fd(s, cfd, 1000)) {
+                char marker;
+                int got;
+                recv_fds(cfd, &marker, 1, &fd, 1, &got);
             }
-            break;
+            close(cfd);
         }
-        pid_t w = waitpid(pid, &status, WNOHANG);
-        if (w == pid) {
-            reaped = true;
-            break;
-        }
-        if (w < 0 && errno != EINTR)
-            break;
     }
-    if (!reaped) {
-        /* Timed out (or the bridge reported an error first): let the helper
-         * finish so no zombie is left. A successful helper exits right after
-         * sending the fd, so this is normally immediate. */
-        waitpid(pid, &status, 0);
-    }
+
+    int status = 0;
+    wait_for_child(pid, &status, s->render_stop_fd, fd < 0 ? 0 : 500);
 
     close(lfd);
     unlink(bridge_path);
@@ -684,10 +900,10 @@ static bool safe_helper_path(const char *path)
  * (>0), or -1 on any failure (no su, helper missing, no output). Blocks for
  * the duration of the helper; called from the render/event threads where a
  * short stall at a session boundary is acceptable. */
-static pid_t run_su_capture_pid(const char *cmd)
+static pid_t run_su_capture_pid(const char *cmd, int stop_fd)
 {
     int link[2];
-    if (pipe(link) < 0) {
+    if (pipe2(link, O_CLOEXEC) < 0) {
         LOGE("settopapp: pipe failed: %s", strerror(errno));
         return -1;
     }
@@ -714,12 +930,30 @@ static pid_t run_su_capture_pid(const char *cmd)
     }
     close(link[1]);
 
+    struct pollfd fds[] = {
+        { .fd = link[0], .events = POLLIN },
+        { .fd = stop_fd, .events = POLLIN },
+    };
     char line[32];
-    ssize_t n = read(link[0], line, sizeof(line) - 1);
+    ssize_t n = -1;
+    /* A signal must not turn a slow root helper into a failed session: retry
+     * both calls on EINTR, recomputing the remaining poll timeout. */
+    const uint64_t deadline = monotonic_now_ns() + (uint64_t)1000 * 1000000;
+    int result;
+    do {
+        uint64_t now = monotonic_now_ns();
+        int remaining = now < deadline ? (int)((deadline - now + 999999) / 1000000) : 0;
+        result = poll(fds, 2, remaining);
+    } while (result < 0 && errno == EINTR && monotonic_now_ns() < deadline);
+    if (result > 0 && !fds[1].revents && (fds[0].revents & POLLIN)) {
+        do {
+            n = read(link[0], line, sizeof(line) - 1);
+        } while (n < 0 && errno == EINTR);
+    }
     close(link[0]);
     int status = 0;
-    waitpid(pid, &status, 0);
-    if (n <= 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    bool exited = wait_for_child(pid, &status, stop_fd, n > 0 ? 500 : 0);
+    if (!exited || n <= 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         LOGE("settopapp: helper failed (status=%d, read=%zd)", status, n);
         return -1;
     }
@@ -731,7 +965,7 @@ static pid_t run_su_capture_pid(const char *cmd)
 /* Run `su -c "<cmd>"` ignoring its output; returns the su exit status, or -1
  * on fork/exec failure. Used for the mode-1 "set" switches, which report
  * success through logcat rather than stdout. */
-static int run_su_status(const char *cmd)
+static int run_su_status(const char *cmd, int stop_fd)
 {
     pid_t pid = fork();
     if (pid < 0) {
@@ -749,22 +983,13 @@ static int run_su_status(const char *cmd)
         _exit(127);
     }
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    return wait_for_child(pid, &status, stop_fd, 1000) && WIFEXITED(status)
+        ? WEXITSTATUS(status) : -1;
 }
 
-/* Resolve the producer (holder of the peer of data socket `data_fd`) to its
- * session-tree-root HOST pid via the helper. promote=false only discovers
- * ("noset"); promote=true additionally moves the whole tree into top-app
- * (mode 2), honouring the optional custom stop-name list. Returns the root
- * pid, or -1. Called at exit-fallback, i.e. the producer is connected right
- * now, so the diag lookup has a live peer; data_fd is live for this whole
- * call (enter_fallback closes it only after this returns). In mode 1 the
- * returned anchor pins the producer's PID namespace (/proc/<pid>/ns/pid) and
- * its /proc/<pid>/root/proc for the later "set" calls. */
-static pid_t topapp_discover_root(struct consumer_state *s, int data_fd,
-                                  bool promote)
+/* Record the anchor before changing cgroups so stop can restore it even
+ * when promotion gets interrupted. */
+static pid_t topapp_discover_root(struct consumer_state *s, int data_fd)
 {
     struct stat st;
     if (data_fd < 0 || fstat(data_fd, &st) < 0 || st.st_ino == 0
@@ -773,29 +998,28 @@ static pid_t topapp_discover_root(struct consumer_state *s, int data_fd,
         return -1;
     }
 
-    /* The inode identifies our end of the data socketpair; the helper resolves
-     * it to the peer the producer holds. The optional stop-name list bounds
-     * the upward PPID scan in both modes: mode 2 uses the scanned root as the
-     * promote tree root, mode 1 as the namespace anchor (and restore root). */
-    char cmd[sizeof(s->topapp_run_path) + sizeof(s->topapp_run_stops) + 32];
-    if (s->topapp_run_stops[0] != '\0' && promote)
-        snprintf(cmd, sizeof(cmd), "%s %llu stops=%s", s->topapp_run_path,
-                 (unsigned long long)st.st_ino, s->topapp_run_stops);
-    else if (s->topapp_run_stops[0] != '\0')
+    char cmd[sizeof(s->topapp_run_path) + sizeof(s->topapp_run_stops) + 48];
+    if (s->topapp_run_stops[0] != '\0')
         snprintf(cmd, sizeof(cmd), "%s %llu stops=%s noset", s->topapp_run_path,
                  (unsigned long long)st.st_ino, s->topapp_run_stops);
-    else if (promote)
-        snprintf(cmd, sizeof(cmd), "%s %llu", s->topapp_run_path,
-                 (unsigned long long)st.st_ino);
     else
         snprintf(cmd, sizeof(cmd), "%s %llu noset", s->topapp_run_path,
                  (unsigned long long)st.st_ino);
+    return run_su_capture_pid(cmd, s->render_stop_fd);
+}
 
-    pid_t root = run_su_capture_pid(cmd);
-    if (root > 0)
-        LOGI("settopapp: tree root %d %s", (int)root,
-             promote ? "promoted to top-app" : "resolved (anchor)");
-    return root;
+static void topapp_change_tree(struct consumer_state *s, bool promote)
+{
+    if (s->topapp_root_pid <= 0)
+        return;
+    char cmd[sizeof(s->topapp_run_path) + 32];
+    const char *action = promote ? "promote" : "restore";
+    snprintf(cmd, sizeof(cmd), "%s %d %s", s->topapp_run_path,
+             (int)s->topapp_root_pid, action);
+    if (run_su_status(cmd, promote ? s->render_stop_fd : -1) != 0)
+        LOGE("settopapp: %s tree %d failed", action, (int)s->topapp_root_pid);
+    if (!promote)
+        s->topapp_root_pid = 0;
 }
 
 /* Mode 1: O(1) switch of one container pid (or its subtree) between top-app
@@ -803,11 +1027,7 @@ static pid_t topapp_discover_root(struct consumer_state *s, int data_fd,
 static int topapp_set(struct consumer_state *s, pid_t container_pid,
                       bool on, bool settree)
 {
-    pthread_mutex_lock(&s->topapp_lock);
     const pid_t anchor = s->topapp_root_pid;
-    pthread_mutex_unlock(&s->topapp_lock);
-    if (anchor <= 0)
-        return -1;
 
     char cmd[sizeof(s->topapp_run_path) + 96];
     const int length = snprintf(cmd, sizeof(cmd), "%s set %d %d opt=%s settree=%s",
@@ -815,31 +1035,7 @@ static int topapp_set(struct consumer_state *s, pid_t container_pid,
                                 on ? "on" : "off", settree ? "true" : "false");
     if (length <= 0 || (size_t)length >= sizeof(cmd))
         return -1;
-    return run_su_status(cmd);
-}
-
-/* Undo every mode-1 boost of this connection: the focused pid (if any) and
- * KWin's own subtree back to the root groups. */
-/* Undo every boost of this connection: restore the whole scanned tree rooted
- * at topapp_root_pid back to the root cgroups. Shared by both modes -- the
- * anchor tree covers KWin's subtree and every focused client subtree mode 1
- * boosted, and mode 2 promoted exactly that tree in the first place. Safe to
- * call with the producer already gone: restore walks the root's tree as it
- * exists NOW (leftover processes still move back; dead ones skip). */
-static void topapp_restore_tree(struct consumer_state *s)
-{
-    pthread_mutex_lock(&s->topapp_lock);
-    pid_t root = s->topapp_root_pid;
-    s->topapp_root_pid = 0;
-    pthread_mutex_unlock(&s->topapp_lock);
-
-    if (root <= 0)
-        return;
-
-    char cmd[sizeof(s->topapp_run_path) + 32];
-    snprintf(cmd, sizeof(cmd), "%s %d restore", s->topapp_run_path, (int)root);
-    if (run_su_capture_pid(cmd) > 0)
-        LOGI("settopapp: tree root %d restored", (int)root);
+    return run_su_status(cmd, s->render_stop_fd);
 }
 
 static void topapp_handle_scheduling_event(struct consumer_state *s,
@@ -853,10 +1049,7 @@ static void topapp_handle_scheduling_event(struct consumer_state *s,
     if (s->topapp_run_mode != 1 || !s->topapp_run_enable)
         return;
 
-    pthread_mutex_lock(&s->topapp_lock);
-    const bool have_anchor = s->topapp_root_pid > 0;
-    pthread_mutex_unlock(&s->topapp_lock);
-    if (!have_anchor)
+    if (s->topapp_root_pid <= 0)
         return;
 
     /* Self-contained switch: the producer already ordered the events so an
@@ -877,12 +1070,105 @@ static void topapp_handle_scheduling_event(struct consumer_state *s,
              settree ? "tree" : "process");
 }
 
+static void interrupt_connection(struct consumer_state *s)
+{
+    pthread_mutex_lock(&s->ctx_lock);
+    if (s->ctx)
+        interrupt_display(s->ctx);
+    pthread_mutex_unlock(&s->ctx_lock);
+}
+
+static jlong set_transport_active(struct consumer_state *s, bool active)
+{
+    pthread_mutex_lock(&s->input_lock);
+    pthread_mutex_lock(&s->ctx_lock);
+    s->transport_active = active;
+    jlong epoch = active ? (jlong)++s->transport_epoch : 0;
+    pthread_mutex_unlock(&s->ctx_lock);
+    pthread_mutex_unlock(&s->input_lock);
+    return epoch;
+}
+
+static void close_connection(struct consumer_state *s)
+{
+    interrupt_connection(s);
+    stop_event_thread(s);
+    audio_set_ctx(s->audio, NULL);
+    topapp_change_tree(s, false);
+
+    pthread_mutex_lock(&s->input_lock);
+    pthread_mutex_lock(&s->ctx_lock);
+    display_ctx *ctx = s->ctx;
+    s->ctx = NULL;
+    s->transport_active = false;
+    pthread_mutex_unlock(&s->ctx_lock);
+    s->input_hdr_enabled = false;
+    s->motion_has_last = false;
+    pthread_mutex_unlock(&s->input_lock);
+    disconnect(ctx);
+    cleanup_dmabufs(s);
+}
+
+static bool send_secondary_resources(struct consumer_state *parent, jlong epoch,
+                                     uint32_t id, uint32_t serial, const int *fds)
+{
+    if (!parent)
+        return false;
+    /* parent->ctx is rewritten under this lock by the main session, so it must be
+     * re-read inside the critical section: a snapshot taken outside would be a
+     * TOCTOU race with close_connection(). */
+    pthread_mutex_lock(&parent->input_lock);
+    bool sent = parent->ctx && parent->transport_active
+        && (jlong)parent->transport_epoch == epoch
+        && get_data_fd(parent->ctx) >= 0
+        && send_display_resources(parent->ctx, id, serial, fds) == 0;
+    pthread_mutex_unlock(&parent->input_lock);
+    if (!sent)
+        LOGE("secondary display: parent session not connected");
+    return sent;
+}
+
+static int connect_secondary(struct consumer_state *s)
+{
+    pacing_reset(s);
+    int peers[DISPLAY_DIRECT_FDS];
+    display_ctx *ctx;
+    if (create_display_ctx_direct(&ctx, peers) < 0)
+        return -1;
+
+    bool sent = push_dmabufs(ctx, s->dmabuf_fds, s->dmabuf_infos, s->buf_count) == 0 &&
+        s->running && send_secondary_resources(s->direct_parent, s->direct_epoch,
+                                              s->direct_id, s->direct_serial, peers);
+    for (int i = 0; i < DISPLAY_DIRECT_FDS; ++i)
+        close(peers[i]);
+
+    pthread_mutex_lock(&s->input_lock);
+    pthread_mutex_lock(&s->ctx_lock);
+    s->direct_sent = sent;
+    if (sent && s->running) {
+        s->ctx = ctx;
+    } else {
+        disconnect(ctx);
+    }
+    pthread_mutex_unlock(&s->ctx_lock);
+    if (s->ctx) {
+        s->input_hdr_enabled = s->active_hdr_enabled;
+        send_hdr_controls_locked(s);
+    }
+    pthread_mutex_unlock(&s->input_lock);
+    return sent && s->running ? 0 : -1;
+}
+
 static int do_connect(struct consumer_state *s)
 {
+    close_connection(s);
     pacing_reset(s);
     /* Snapshot the connection config for this attempt. */
     pthread_mutex_lock(&s->cfg_lock);
     bool use_root = s->cfg_use_root;
+    bool hdr_enabled = s->cfg_hdr_enabled;
+    bool hdr10_supported = s->cfg_hdr10_supported;
+    s->active_hdr_enabled = hdr_enabled;
     char sock_path[sizeof(s->cfg_socket_path)];
     char helper_path[sizeof(s->cfg_helper_path)];
     char bridge_path[sizeof(s->cfg_bridge_path)];
@@ -898,21 +1184,8 @@ static int do_connect(struct consumer_state *s)
 
     const char *sock = sock_path;
 
-    /* A boosted producer from the previous session must not keep its top-app
-     * priority across a reconnect cycle; restore the whole tree before the
-     * old ctx dies. */
-    topapp_restore_tree(s);
-
-    if (s->ctx) {
-        audio_set_ctx(s->audio, NULL);   /* detach audio before the old ctx (and its fd) dies */
-        stop_event_thread(s);
-        join_event_thread(s);
-        pthread_mutex_lock(&s->input_lock);
-        disconnect(s->ctx);
-        s->ctx = NULL;
-        pthread_mutex_unlock(&s->input_lock);
-    }
-    cleanup_dmabufs(s);
+    if (hdr_enabled && !hdr10_supported)
+        return reject_display(s, 1);
 
     ANativeWindow *win = s->window;
     pthread_mutex_lock(&s->cfg_lock);
@@ -933,16 +1206,44 @@ static int do_connect(struct consumer_state *s)
        s->screen_h = ANativeWindow_getHeight(win);
     }
 
-    /* dequeueBuffer needs the window connected to an API first (ANativeWindow_lock
-     * did this internally). Disconnect first so reconnect is idempotent. */
-    anw_api_disconnect(win, ANW_API_CPU);
-    if (anw_api_connect(win, ANW_API_CPU) != 0) {
-        LOGE("api_connect(CPU) failed");
+    /* Connect and configure with the same exclusion used by stop's disconnect. */
+    pthread_mutex_lock(&s->window_lock);
+    if (!s->running) {
+        pthread_mutex_unlock(&s->window_lock);
         return -1;
     }
+    anw_api_disconnect(win, ANW_API_CPU);
+    if (anw_api_connect(win, ANW_API_CPU) != 0) {
+        pthread_mutex_unlock(&s->window_lock);
+        LOGE("api_connect(CPU) failed");
+        return hdr_enabled ? reject_display(s, 2) : -1;
+    }
 
-    ANativeWindow_setBuffersGeometry(win, s->screen_w, s->screen_h,
-                                     AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM);
+    s->pixel_format = hdr_enabled ? AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM
+                                  : AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+    int geometry_rc = ANativeWindow_setBuffersGeometry(win, s->screen_w, s->screen_h,
+                                                       s->pixel_format);
+    // Dataspace describes already encoded pixels. KDE follows this consumer
+    // buffer format unless HDR is explicitly disabled in its environment.
+    int dataspace_rc = ANativeWindow_setBuffersDataSpace(win,
+            hdr_enabled ? ADATASPACE_BT2020_PQ : ADATASPACE_SRGB);
+    if (geometry_rc != 0 || dataspace_rc != 0) {
+        pthread_mutex_unlock(&s->window_lock);
+        LOGE("surface configuration failed: HDR=%d geometry=%d dataspace=%d",
+             hdr_enabled, geometry_rc, dataspace_rc);
+        return hdr_enabled ? reject_display(s, 2) : -1;
+    }
+
+    if (s->buffer_turns >= 0) {
+        static const int transforms[] = {
+            ANATIVEWINDOW_TRANSFORM_IDENTITY, ANATIVEWINDOW_TRANSFORM_ROTATE_90,
+            ANATIVEWINDOW_TRANSFORM_ROTATE_180, ANATIVEWINDOW_TRANSFORM_ROTATE_270,
+        };
+        if (ANativeWindow_setBuffersTransform(win, transforms[s->buffer_turns % 4]) != 0) {
+            pthread_mutex_unlock(&s->window_lock);
+            return reject_display(s, 3);
+        }
+    }
 
     int min_undequeued = 0;
     api.query(win, ANATIVEWINDOW_QUERY_MIN_UNDEQUEUED_BUFFERS, &min_undequeued);
@@ -950,43 +1251,55 @@ static int do_connect(struct consumer_state *s)
     if (total > MAX_COLLECT_BUFS)
         total = MAX_COLLECT_BUFS;
 
-    api.setBufferCount(win, total);
+    int count_rc = api.setBufferCount(win, total);
+    if (count_rc == 0 && s->retained_surface) {
+        /* Without a visible TextureView, the asynchronous queue can keep
+         * cycling the first two allocated slots. Allocate the pool up front. */
+        ANativeWindow_tryAllocateBuffers(win);
+    }
+    pthread_mutex_unlock(&s->window_lock);
+    if (count_rc != 0) {
+        LOGE("setBufferCount failed");
+        return hdr_enabled ? reject_display(s, 2) : -1;
+    }
 
     s->buf_count = total;
     if (collect_dmabufs(s) < 0)
+        return hdr_enabled ? reject_display(s, 2) : -1;
+
+    if (s->direct_parent)
+        return connect_secondary(s);
+
+    LOGI("connecting to %s (%dx%d, %d bufs, root=%d format=%u HDR=%d)", sock,
+         s->screen_w, s->screen_h, s->buf_count, use_root,
+         s->pixel_format, hdr_enabled);
+
+    int ctrl_fd = use_root ? recv_fd_via_root_helper(s, sock, helper_path, bridge_path)
+                          : try_connect_unix(sock);
+    if (ctrl_fd < 0)
         return -1;
-
-    LOGI("connecting to %s (%dx%d, %d bufs, root=%d)", sock,
-         s->screen_w, s->screen_h, s->buf_count, use_root);
-
-    pthread_mutex_lock(&s->input_lock);
-    if (use_root) {
-        int ctrl_fd = recv_fd_via_root_helper(sock, helper_path, bridge_path);
-        if (ctrl_fd < 0) {
-            LOGE("root helper connect failed");
-            pthread_mutex_unlock(&s->input_lock);
-            return -1;
-        }
-        if (connect_to_deamon_with_fd(&s->ctx, ctrl_fd) < 0) {
-            LOGE("connect_to_deamon_with_fd failed");
-            pthread_mutex_unlock(&s->input_lock);
-            return -1;
-        }
-    } else if (connect_to_deamon(&s->ctx, sock) < 0) {
-        LOGE("connect_to_deamon failed");
-        pthread_mutex_unlock(&s->input_lock);
+    if (!s->running) {
+        close(ctrl_fd);
         return -1;
     }
 
+    display_ctx *ctx;
+    if (connect_to_deamon_with_fd(&ctx, ctrl_fd) < 0) {
+        LOGE("could not open display channel: %s", strerror(errno));
+        return -1;
+    }
     /* Register immediately: the daemon can die between the handshake and the
      * rest of this setup, and the callbacks must be able to report it. */
-    set_fallback_callback(s->ctx, on_fallback, s);
-    set_exit_fallback_callback(s->ctx, on_exit_fallback, s);
-    consumer_set_control_lost_callback(s->ctx, on_control_lost, s);
-
-    set_screen_info(s->ctx, s->screen_w, s->screen_h,
-                    PIXEL_FORMAT_RGBA_8888, s->refresh_mhz);
-    push_dmabufs(s->ctx, s->dmabuf_fds, s->dmabuf_infos, s->buf_count);
+    set_fallback_callback(ctx, on_fallback, s);
+    set_exit_fallback_callback(ctx, on_exit_fallback, s);
+    consumer_set_control_lost_callback(ctx, on_control_lost, s);
+    if (set_screen_info(ctx, s->screen_w, s->screen_h,
+                        s->dmabuf_infos[0].format, s->refresh_mhz) < 0 ||
+        push_dmabufs(ctx, s->dmabuf_fds, s->dmabuf_infos, s->buf_count) < 0) {
+        LOGE("could not send display configuration: %s", strerror(errno));
+        disconnect(ctx);
+        return -1;
+    }
 
     /* Register the camera service only when it was initialised (i.e. the user
      * enabled it in settings and granted CAMERA). The service_info lives in this
@@ -998,16 +1311,20 @@ static int do_connect(struct consumer_state *s)
         s->camera_svc.allocate_resource = camera_allocate_resource;
         s->camera_svc.free_resource = camera_free_resource;
         s->camera_svc.userdata = s;
-        allocate_services(s->ctx, &s->camera_svc, 1);
+        allocate_services(ctx, &s->camera_svc, 1);
     }
 
-    audio_set_ctx(s->audio, s->ctx);   /* audio fd is now live; threads pick it up via get_audio_fd */
-
-    s->need_reconnect = false;
-    s->pacing.interval_start_ns = monotonic_now_ns();
-    LOGI("connected");
+    pthread_mutex_lock(&s->input_lock);
+    pthread_mutex_lock(&s->ctx_lock);
+    if (s->running)
+        s->ctx = ctx;
+    else
+        disconnect(ctx);
+    s->input_hdr_enabled = hdr_enabled;
+    pthread_mutex_unlock(&s->ctx_lock);
     pthread_mutex_unlock(&s->input_lock);
-    return 0;
+    s->pacing.interval_start_ns = monotonic_now_ns();
+    return s->running ? 0 : -1;
 }
 
 static void on_fallback(void *userdata)
@@ -1015,51 +1332,23 @@ static void on_fallback(void *userdata)
     struct consumer_state *s = userdata;
     LOGI("fallback triggered");
 
-    /* The producer is gone (or the link broke): its top-app boost must end
-     * now, before any process can leak foreground priority for a whole
-     * session. One tree sweep covers every pid either mode boosted. */
-    topapp_restore_tree(s);
-
-    audio_set_ctx(s->audio, NULL);   /* the lib has closed the audio fd; stop touching it */
-
-    /* Let the owning MainActivity probe the daemon socket and close the window if the
-     * daemon is gone. onFallback() marshals itself to the UI thread on the Java side. */
-    if (g_jvm && s->activity_obj) {
-        JNIEnv *env = NULL;
-        bool attached = false;
-        if ((*g_jvm)->GetEnv(g_jvm, (void **)&env, JNI_VERSION_1_6) == JNI_EDETACHED) {
-            if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) == 0)
-                attached = true;
-        }
-        if (env) {
-            jclass cls = (*env)->GetObjectClass(env, s->activity_obj);
-            jmethodID mid = (*env)->GetMethodID(env, cls, "onFallback", "()V");
-            if (mid)
-                (*env)->CallVoidMethod(env, s->activity_obj, mid);
-        }
-        if (attached)
-            (*g_jvm)->DetachCurrentThread(g_jvm);
-    }
-
-    // Disable clip listener on Java side before stopping event thread
-    if (g_jvm && s->clipboard_obj) {
-        JNIEnv *env = NULL;
-        bool attached = false;
-        if ((*g_jvm)->GetEnv(g_jvm, (void **)&env, JNI_VERSION_1_6) == JNI_EDETACHED) {
-            if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) == 0)
-                attached = true;
-        }
-        if (env) {
-            jclass cls = (*env)->GetObjectClass(env, s->clipboard_obj);
-            jmethodID mid = (*env)->GetMethodID(env, cls, "nativeClipListening", "(Z)V");
-            if (mid)
-                (*env)->CallVoidMethod(env, s->clipboard_obj, mid, JNI_FALSE);
-        }
-        if (attached)
-            (*g_jvm)->DetachCurrentThread(g_jvm);
-    }
-
+    set_transport_active(s, false);
     stop_event_thread(s);
+    audio_set_ctx(s->audio, NULL);
+    topapp_change_tree(s, false);
+    if (!s->running)
+        return;
+
+    JNIEnv *env = NULL;
+    if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) != JNI_OK)
+        return;
+    set_clip_transport(env, s->clipboard_obj, 0);
+    jmethodID method = callback_method(env, s->activity_obj, "onFallback", "()V");
+    if (method) {
+        (*env)->CallVoidMethod(env, s->activity_obj, method);
+        clear_jni_exception(env);
+    }
+    (*g_jvm)->DetachCurrentThread(g_jvm);
 }
 
 /* The daemon/broker accepted our connection once, but its control socket is now
@@ -1084,11 +1373,11 @@ static void on_control_lost(void *userdata)
             attached = true;
     }
     if (env) {
-        jclass cls = (*env)->GetObjectClass(env, s->activity_obj);
-        jmethodID mid = (*env)->GetMethodID(env, cls, "onControlLost", "()V");
-        if (mid)
+        jmethodID mid = callback_method(env, s->activity_obj, "onControlLost", "()V");
+        if (mid) {
             (*env)->CallVoidMethod(env, s->activity_obj, mid);
-        (*env)->DeleteLocalRef(env, cls);
+            clear_jni_exception(env);
+        }
     }
     if (attached)
         (*g_jvm)->DetachCurrentThread(g_jvm);
@@ -1097,59 +1386,40 @@ static void on_control_lost(void *userdata)
 static void on_exit_fallback(void *userdata)
 {
     struct consumer_state *s = userdata;
-    LOGI("exit fallback triggered");
+    if (!s->running)
+        return;
 
-    /* Producer (re)connected. Mode 2 promotes the whole tree right here;
-     * mode 1 only discovers the namespace anchor now -- the per-pid boosts
-     * happen when the event thread drains KWin's producer-identity and
-     * active-window reports queued on the data socket. Runs before anything
-     * JNI below so a failure here never breaks the session restart.
-     * cfg_topapp_enable is read locklessly like every other cfg read on this
-     * path (Java only reconfigures between connections). */
+    jlong epoch = set_transport_active(s, true);
+    LOGI("producer connected");
+    audio_set_ctx(s->audio, s->ctx);
     if (s->topapp_run_enable && s->topapp_run_path[0] != '\0') {
-        pid_t root = topapp_discover_root(s, get_data_fd(s->ctx),
-                                          s->topapp_run_mode == 2);
-        if (root > 0) {
-            pthread_mutex_lock(&s->topapp_lock);
-            s->topapp_root_pid = root;
-            pthread_mutex_unlock(&s->topapp_lock);
-        }
+        int data_fd = s->ctx ? dup_display_data_fd(s->ctx) : -1;
+        s->topapp_root_pid = topapp_discover_root(s, data_fd);
+        if (data_fd >= 0)
+            close(data_fd);
+        if (s->running && s->topapp_run_mode == 2)
+            topapp_change_tree(s, true);
     }
+    if (!s->running)
+        return;
 
     send_refresh_rate(s);
+    pthread_mutex_lock(&s->input_lock);
+    send_hdr_controls_locked(s);
+    pthread_mutex_unlock(&s->input_lock);
 
     JNIEnv *env = NULL;
-    if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) != 0) {
-        LOGE("on_exit_fallback: AttachCurrentThread failed");
-        return;
+    if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) == JNI_OK) {
+        set_clip_transport(env, s->clipboard_obj, epoch);
+        jmethodID method = callback_method(env, s->activity_obj,
+                                           "onDesktopReconnected", "()V");
+        if (method) {
+            (*env)->CallVoidMethod(env, s->activity_obj, method);
+            clear_jni_exception(env);
+        }
+        (*g_jvm)->DetachCurrentThread(g_jvm);
     }
-
-    // Enable clip listener on Java side
-    jclass cls = (*env)->GetObjectClass(env, s->clipboard_obj);
-    jmethodID listenMid = (*env)->GetMethodID(env, cls, "nativeClipListening", "(Z)V");
-    if (listenMid)
-        (*env)->CallVoidMethod(env, s->clipboard_obj, listenMid, JNI_TRUE);
-
     start_event_thread(s);
-
-    // Initial clipboard sync: read current system clipboard and send to producer
-    jmethodID syncMethod = (*env)->GetMethodID(env, cls, "nativeClipboardSync", "()V");
-    if (syncMethod)
-        (*env)->CallVoidMethod(env, s->clipboard_obj, syncMethod);
-
-    /* The consumer is live again (fresh producer session): let the owning window
-     * hide its "waiting for desktop" page. Posted to the UI thread on the Java
-     * side, so this render-thread call never blocks on window work. */
-    if (s->activity_obj) {
-        jclass activityCls = (*env)->GetObjectClass(env, s->activity_obj);
-        jmethodID reconnectedMid =
-            (*env)->GetMethodID(env, activityCls, "onDesktopReconnected", "()V");
-        if (reconnectedMid)
-            (*env)->CallVoidMethod(env, s->activity_obj, reconnectedMid);
-        (*env)->DeleteLocalRef(env, activityCls);
-    }
-
-    (*g_jvm)->DetachCurrentThread(g_jvm);
 }
 
 static void *render_thread_func(void *arg)
@@ -1157,27 +1427,34 @@ static void *render_thread_func(void *arg)
     struct consumer_state *s = arg;
     LOGI("render thread started");
 
+    bool reconnect = true;
     while (s->running) {
-        if (s->need_reconnect) {
+        if (reconnect) {
             LOGI("reconnecting...");
             TracyCZoneN(zConnect, "do_connect", 1);
             int rc = do_connect(s);
             TracyCZoneEnd(zConnect);
+            if (rc == CONNECT_DISPLAY_REJECTED)
+                break;
             if (rc < 0) {
+                if (s->direct_parent)
+                    break;
                 /* No ctrl fd exists on a failed connect, so the lib cannot report
                  * HUP. After a few failed retries hand control to Java, which
                  * shows the Anland page and probes the socket at a low rate
                  * instead of spawning a root helper twice a second forever. */
                 if (++s->connect_failures >= 6)
                     on_control_lost(s);
-                usleep(500000);
+                wait_for_render_fd(s, -1, 500);
                 continue;
             }
             s->connect_failures = 0;
+            reconnect = false;
         }
-
+        if (!s->running)
+            break;
         if (!s->ctx) {
-            usleep(16000);
+            wait_for_render_fd(s, -1, 16);
             continue;
         }
 
@@ -1195,7 +1472,7 @@ static void *render_thread_func(void *arg)
             if (rc != 1) {
                 /* -1: control channel gone; Java is tearing this instance down.
                  * 0: still waiting for a producer. */
-                usleep(rc < 0 ? 50000 : 16000);
+                wait_for_render_fd(s, -1, rc < 0 ? 50 : 16);
                 continue;
             }
         }
@@ -1203,26 +1480,42 @@ static void *render_thread_func(void *arg)
         ANativeWindowBuffer *anb = NULL;
         int acqfence = -1;
         TracyCZoneN(zDequeue, "dequeueBuffer", 1);
-        int dq = api.dequeueBuffer(s->window, &anb, &acqfence);
+        int dq = dequeue_surface_buffer(s, &anb, &acqfence);
         TracyCZoneEnd(zDequeue);
         const uint64_t dequeued_ns = monotonic_now_ns();
         if (dq != 0 || !anb) {
-            usleep(16000);
+            if (!s->running)
+                break;
+            if (s->active_hdr_enabled) {
+                reject_display(s, 2);
+                break;
+            }
+            if (s->direct_parent)
+                break;
+            wait_for_render_fd(s, -1, 16);
             continue;
+        }
+        if (s->active_hdr_enabled && (uint32_t)anb->format != s->pixel_format) {
+            submit_surface_buffer(s, anb, acqfence, false);
+            reject_display(s, 2);
+            break;
         }
         /* Emulate ANativeWindow_lock: CPU-wait the acquire fence so the buffer is
          * already safe to write (SurfaceFlinger done reading the previous frame)
          * before we hand it to the producer. A sync_file fd signals POLLIN. */
         if (acqfence >= 0) {
             TracyCZoneN(zAcqFence, "acquire fence wait", 1);
-            struct pollfd fpfd = { .fd = acqfence, .events = POLLIN };
             const uint64_t wait_start_ns = monotonic_now_ns();
-            poll(&fpfd, 1, 1000);
+            bool acquired = wait_for_render_fd(s, acqfence, 1000);
             const uint64_t wait_end_ns = monotonic_now_ns();
             if (wait_end_ns >= wait_start_ns)
                 pacing_add(&s->pacing.acquire_fence_wait, wait_end_ns - wait_start_ns);
-            close(acqfence);
             TracyCZoneEnd(zAcqFence);
+            if (!acquired) {
+                submit_surface_buffer(s, anb, acqfence, false);
+                continue;
+            }
+            close(acqfence);
         }
 
         int idx = -1;
@@ -1234,8 +1527,17 @@ static void *render_thread_func(void *arg)
         }
 
         if (idx < 0) {
+            if (s->active_hdr_enabled) {
+                submit_surface_buffer(s, anb, -1, false);
+                reject_display(s, 2);
+                break;
+            }
+            if (s->direct_parent) {
+                submit_surface_buffer(s, anb, -1, false);
+                break;
+            }
             queue_surface_buffer(s, anb, -1, -1, 0);
-            usleep(16000);
+            wait_for_render_fd(s, -1, 16);
             continue;
         }
 
@@ -1248,33 +1550,108 @@ static void *render_thread_func(void *arg)
         int sel = select_dmabuf(s->ctx, idx);
         TracyCZoneEnd(zSelect);
         if (sel < 0) {
-            queue_surface_buffer(s, anb, -1, idx, 0);
-            usleep(16000);
+            reconnect = true;
+            submit_surface_buffer(s, anb, -1, false);
+            if (s->direct_parent)
+                break;
+            wait_for_render_fd(s, -1, 16);
             continue;
         }
 
         /* The producer renders into the buffer and hands back a render-done fence
-         * over data_fd (reverse). Queue with it so SurfaceFlinger waits GPU-side
-         * before scanout -- this lets the producer submit before its GPU render
-         * completes (no glFinish stall). rfence == -1 falls back to "ready now". */
-        TracyCZoneN(zRefresh, "refresh_done (producer render)", 1);
+         * over the fence channel. SurfaceFlinger waits on the fence before scanout. */
+        TracyCZoneN(zRefresh, "wait_render_done", 1);
         const uint64_t wait_start_ns = monotonic_now_ns();
-        int rfence = refresh_done(s->ctx);
+        int rfence;
+        int rendered = wait_render_done(s->ctx, s->render_stop_fd, &rfence);
         const uint64_t completion_ns = monotonic_now_ns();
         TracyCZoneEnd(zRefresh);
-        if (completion_ns >= wait_start_ns) {
+        if (rendered == 1 && completion_ns >= wait_start_ns) {
             s->pacing.producer_waits++;
             pacing_add(&s->pacing.producer_wait, completion_ns - wait_start_ns);
         }
-        queue_surface_buffer(s, anb, rfence, idx, completion_ns);
+        if (rendered < 0 || !s->running) {
+            submit_surface_buffer(s, anb, rfence, false);
+            if (s->direct_parent)
+                break;
+            continue;
+        }
+        int queue_rc = queue_surface_buffer(s, anb, rfence, idx, completion_ns);
+        if (rendered == 0)
+            wait_for_render_fd(s, -1, 16);
+        if (queue_rc != 0) {
+            if (s->active_hdr_enabled) {
+                reject_display(s, 2);
+                break;
+            }
+            if (s->direct_parent)
+                break;
+        }
         TracyCFrameMark;
     }
 
+    if (s->direct_parent) {
+        // Close the secondary sockets while the Java host still owns its Surface.
+        close_connection(s);
+        if (s->running) {
+            if (!s->direct_sent)
+                send_secondary_resources(s->direct_parent, s->direct_epoch,
+                                         s->direct_id, s->direct_serial, NULL);
+            JNIEnv *env = NULL;
+            if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) == JNI_OK) {
+                jmethodID method = callback_method(env, s->activity_obj, "onFallback", "()V");
+                if (method) {
+                    (*env)->CallVoidMethod(env, s->activity_obj, method);
+                    clear_jni_exception(env);
+                }
+                (*g_jvm)->DetachCurrentThread(g_jvm);
+            }
+        }
+    }
     LOGI("render thread stopped");
     return NULL;
 }
 
 /* ---------- JNI ---------- */
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved)
+{
+    (void)reserved;
+    g_jvm = vm;
+    return JNI_VERSION_1_6;
+}
+
+static void stop_pipeline(JNIEnv *env, struct consumer_state *s)
+{
+    s->running = false;
+    s->event_running = false;
+    if (s->render_joinable) {
+        while (eventfd_write(s->render_stop_fd, 1) < 0 && errno == EINTR) {}
+        interrupt_connection(s);
+        pthread_mutex_lock(&s->window_lock);
+        anw_api_disconnect(s->window, ANW_API_CPU);
+        pthread_mutex_unlock(&s->window_lock);
+        pthread_join(s->render_thread, NULL);
+        s->render_joinable = false;
+    }
+
+    audio_stop(s->audio);
+    close_connection(s);
+    if (s->clipboard_obj) {
+        set_clip_transport(env, s->clipboard_obj, 0);
+        (*env)->DeleteGlobalRef(env, s->clipboard_obj);
+        s->clipboard_obj = NULL;
+    }
+    if (s->activity_obj) {
+        (*env)->DeleteGlobalRef(env, s->activity_obj);
+        s->activity_obj = NULL;
+    }
+    if (s->window) {
+        ANativeWindow_release(s->window);
+        s->window = NULL;
+    }
+}
+
 
 static void copy_jstring(JNIEnv *env, jstring js, char *dst, size_t dstsz)
 {
@@ -1288,6 +1665,7 @@ static void copy_jstring(JNIEnv *env, jstring js, char *dst, size_t dstsz)
         dst[dstsz - 1] = '\0';
         (*env)->ReleaseStringUTFChars(env, js, s);
     } else {
+        clear_jni_exception(env);
         dst[0] = '\0';
     }
 }
@@ -1297,20 +1675,34 @@ static void copy_jstring(JNIEnv *env, jstring js, char *dst, size_t dstsz)
 #define STATE(h) ((struct consumer_state *)(uintptr_t)(h))
 
 JNIEXPORT jlong JNICALL
-Java_com_anland_consumer_Native_nativeCreate(JNIEnv *env, jclass clazz)
+Java_com_anland_consumer_Native_nativeCreate(JNIEnv *env, jclass clazz, jboolean primary)
 {
     (void)env; (void)clazz;
     struct consumer_state *s = calloc(1, sizeof(*s));
     if (!s)
         return 0;
-    pthread_mutex_init(&s->lock, NULL);
+    s->render_stop_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (s->render_stop_fd < 0) {
+        free(s);
+        return 0;
+    }
+    atomic_init(&s->running, false);
+    atomic_init(&s->event_running, false);
+    atomic_init(&s->refresh_mhz, 0);
+    pthread_mutex_init(&s->window_lock, NULL);
+    pthread_mutex_init(&s->ctx_lock, NULL);
     pthread_mutex_init(&s->input_lock, NULL);
     pthread_mutex_init(&s->cfg_lock, NULL);
-    pthread_mutex_init(&s->topapp_lock, NULL);
     s->cfg_topapp_mode = 1;
+    s->cfg_hdr_sdr_white_nits = (int)ANLAND_HDR_SDR_WHITE_NITS;
+    s->cfg_hdr_content_gain_percent = (int)ANLAND_HDR_CONTENT_GAIN_DEFAULT_PERCENT;
+    for (int i = 0; i < MAX_COLLECT_BUFS; i++)
+        s->dmabuf_fds[i] = -1;
     strncpy(s->cfg_socket_path, "/data/local/tmp/display_daemon.sock",
             sizeof(s->cfg_socket_path) - 1);
-    s->audio = audio_create();
+    s->is_primary = (primary == JNI_TRUE);
+    if (s->is_primary)
+        s->audio = audio_create();
     LOGI("instance %p created", (void *)s);
     return (jlong)(uintptr_t)s;
 }
@@ -1322,55 +1714,15 @@ Java_com_anland_consumer_Native_nativeDestroy(JNIEnv *env, jclass clazz, jlong h
     if (!s)
         return;
 
-    /* Stop the transport (mirrors nativeStop), release the camera client + audio
-     * bridge, then free. */
-    pthread_mutex_lock(&s->lock);
-    if (s->running) {
-        s->running = false;
-        pthread_mutex_unlock(&s->lock);
-        pthread_join(s->render_thread, NULL);
-        pthread_mutex_lock(&s->lock);
-    }
-    if (s->ctx) {
-        stop_event_thread(s);
-        join_event_thread(s);
-        topapp_restore_tree(s);
-        pthread_mutex_lock(&s->input_lock);
-        disconnect(s->ctx);
-        s->ctx = NULL;
-        pthread_mutex_unlock(&s->input_lock);
-    } else {
-        topapp_restore_tree(s);
-    }
-    cleanup_dmabufs(s);
-    if (s->window) {
-        ANativeWindow_release(s->window);
-        s->window = NULL;
-    }
-    pthread_mutex_unlock(&s->lock);
-
+    stop_pipeline(env, s);
     audio_destroy(s->audio);
-    s->audio = NULL;
-    camera_release_client(s);   /* window gone: tear down its camera channels */
-
-    if (s->clipboard_obj && g_jvm) {
-        JNIEnv *e = NULL;
-        bool attached = false;
-        if ((*g_jvm)->GetEnv(g_jvm, (void **)&e, JNI_VERSION_1_6) == JNI_EDETACHED)
-            attached = ((*g_jvm)->AttachCurrentThread(g_jvm, &e, NULL) == 0);
-        if (e) {
-            (*e)->DeleteGlobalRef(e, s->clipboard_obj);
-            if (s->activity_obj)
-                (*e)->DeleteGlobalRef(e, s->activity_obj);
-        }
-        if (attached)
-            (*g_jvm)->DetachCurrentThread(g_jvm);
-    }
-    s->activity_obj = NULL;
-    pthread_mutex_destroy(&s->topapp_lock);
+    if (s->is_primary)
+        camera_release_client(s);
+    close(s->render_stop_fd);
     pthread_mutex_destroy(&s->cfg_lock);
     pthread_mutex_destroy(&s->input_lock);
-    pthread_mutex_destroy(&s->lock);
+    pthread_mutex_destroy(&s->ctx_lock);
+    pthread_mutex_destroy(&s->window_lock);
     LOGI("instance %p destroyed", (void *)s);
     free(s);
 }
@@ -1383,7 +1735,7 @@ Java_com_anland_consumer_Native_nativeSetFocused(
 {
     (void)env; (void)clazz;
     struct consumer_state *s = STATE(handle);
-    if (s && focused)
+    if (s && s->is_primary && focused)
         camera_set_focus(s);
 }
 
@@ -1391,7 +1743,7 @@ JNIEXPORT void JNICALL
 Java_com_anland_consumer_Native_nativeConfigure(
     JNIEnv *env, jclass clazz, jlong handle, jstring socketPath, jboolean useRoot,
     jstring helperPath, jstring bridgePath, jboolean topappEnable, jstring topappPath,
-    jint topappMode, jstring topappStops)
+    jint topappMode, jstring topappStops, jboolean hdrEnabled, jboolean hdr10Supported)
 {
     struct consumer_state *s = STATE(handle);
     if (!s)
@@ -1402,6 +1754,8 @@ Java_com_anland_consumer_Native_nativeConfigure(
     if (tmp[0] != '\0')
         memcpy(s->cfg_socket_path, tmp, sizeof(s->cfg_socket_path));
     s->cfg_use_root = (useRoot == JNI_TRUE);
+    s->cfg_hdr_enabled = (hdrEnabled == JNI_TRUE);
+    s->cfg_hdr10_supported = (hdr10Supported == JNI_TRUE);
     copy_jstring(env, helperPath, s->cfg_helper_path, sizeof(s->cfg_helper_path));
     copy_jstring(env, bridgePath, s->cfg_bridge_path, sizeof(s->cfg_bridge_path));
     s->cfg_topapp_enable = (topappEnable == JNI_TRUE);
@@ -1419,6 +1773,46 @@ Java_com_anland_consumer_Native_nativeConfigure(
     LOGI("configured: socket=%s root=%d helper=%s bridge=%s topapp=%d mode=%d stops=%s",
          s->cfg_socket_path, s->cfg_use_root, s->cfg_helper_path, s->cfg_bridge_path,
          s->cfg_topapp_enable, s->cfg_topapp_mode, s->cfg_topapp_stops);
+}
+
+JNIEXPORT void JNICALL
+Java_com_anland_consumer_Native_nativeSetHdrSdrWhiteNits(
+    JNIEnv *env, jclass clazz, jlong handle, jint nits)
+{
+    (void)env; (void)clazz;
+    struct consumer_state *s = STATE(handle);
+    if (!s)
+        return;
+    if (nits < (int)ANLAND_HDR_SDR_WHITE_MIN_NITS)
+        nits = (int)ANLAND_HDR_SDR_WHITE_MIN_NITS;
+    if (nits > (int)ANLAND_HDR_SDR_WHITE_MAX_NITS)
+        nits = (int)ANLAND_HDR_SDR_WHITE_MAX_NITS;
+    pthread_mutex_lock(&s->cfg_lock);
+    s->cfg_hdr_sdr_white_nits = nits;
+    pthread_mutex_unlock(&s->cfg_lock);
+    pthread_mutex_lock(&s->input_lock);
+    send_hdr_sdr_white_locked(s);
+    pthread_mutex_unlock(&s->input_lock);
+}
+
+JNIEXPORT void JNICALL
+Java_com_anland_consumer_Native_nativeSetHdrContentGainPercent(
+    JNIEnv *env, jclass clazz, jlong handle, jint percent)
+{
+    (void)env; (void)clazz;
+    struct consumer_state *s = STATE(handle);
+    if (!s)
+        return;
+    if (percent < (int)ANLAND_HDR_CONTENT_GAIN_MIN_PERCENT)
+        percent = (int)ANLAND_HDR_CONTENT_GAIN_MIN_PERCENT;
+    if (percent > (int)ANLAND_HDR_CONTENT_GAIN_MAX_PERCENT)
+        percent = (int)ANLAND_HDR_CONTENT_GAIN_MAX_PERCENT;
+    pthread_mutex_lock(&s->cfg_lock);
+    s->cfg_hdr_content_gain_percent = percent;
+    pthread_mutex_unlock(&s->cfg_lock);
+    pthread_mutex_lock(&s->input_lock);
+    send_hdr_content_gain_locked(s);
+    pthread_mutex_unlock(&s->input_lock);
 }
 
 JNIEXPORT void JNICALL
@@ -1449,82 +1843,125 @@ Java_com_anland_consumer_Native_nativeSetScreenSize(
     pthread_mutex_unlock(&s->cfg_lock);
 }
 
+static bool start_pipeline(JNIEnv *env, struct consumer_state *s, jobject surface,
+                           jobject clipboardTarget, jobject activityTarget, jint bufferTurns,
+                           bool retainedSurface)
+{
+    if (!s)
+        return false;
+
+    pthread_mutex_lock(&s->cfg_lock);
+    bool hdr_enabled = s->cfg_hdr_enabled;
+    pthread_mutex_unlock(&s->cfg_lock);
+
+    stop_pipeline(env, s);
+    s->buffer_turns = bufferTurns;
+    s->retained_surface = retainedSurface;
+    pthread_once(&api_once, load_window_api);
+    if (api_status < 0) {
+        LOGE("failed to load ANativeWindow hidden API");
+        if (hdr_enabled && !s->direct_parent)
+            call_display_error(env, activityTarget, 2);
+        return false;
+    }
+
+    if (surface)
+        s->window = ANativeWindow_fromSurface(env, surface);
+    bool window_exception = clear_jni_exception(env);
+    if (window_exception || !s->window)
+        goto fail;
+
+    if (clipboardTarget) {
+        s->clipboard_obj = (*env)->NewGlobalRef(env, clipboardTarget);
+        if (clear_jni_exception(env) || !s->clipboard_obj)
+            goto fail;
+    }
+    if (activityTarget) {
+        s->activity_obj = (*env)->NewGlobalRef(env, activityTarget);
+        if (clear_jni_exception(env) || !s->activity_obj)
+            goto fail;
+    }
+
+    eventfd_t signal;
+    while (eventfd_read(s->render_stop_fd, &signal) < 0 && errno == EINTR) {}
+    s->running = true;
+    s->connect_failures = 0;
+    s->daemon_lost_reported = false;
+    if (pthread_create(&s->render_thread, NULL, render_thread_func, s) != 0)
+        goto fail;
+    s->render_joinable = true;
+    audio_start(s->audio);
+    return true;
+
+fail:
+    LOGE("failed to start native display pipeline");
+    stop_pipeline(env, s);
+    if (hdr_enabled && !s->direct_parent)
+        call_display_error(env, activityTarget, 2);
+    return false;
+}
+
 JNIEXPORT void JNICALL
 Java_com_anland_consumer_Native_nativeStart(
     JNIEnv *env, jclass clazz, jlong handle, jobject surface, jobject clipboardTarget,
-    jobject activityTarget)
+    jobject activityTarget, jint bufferTurns, jboolean retainedSurface)
+{
+    start_pipeline(env, STATE(handle), surface, clipboardTarget, activityTarget, bufferTurns,
+                   retainedSurface == JNI_TRUE);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_anland_consumer_Native_nativeStartSecondary(
+    JNIEnv *env, jclass clazz, jlong handle, jlong parent, jlong epoch,
+    jint id, jint serial, jobject surface, jboolean hdr, jobject callback)
 {
     struct consumer_state *s = STATE(handle);
-    if (!s)
+    if (!s || !parent)
+        return JNI_FALSE;
+    stop_pipeline(env, s);
+    s->direct_parent = STATE(parent);
+    s->direct_epoch = epoch;
+    s->direct_id = (uint32_t)id;
+    s->direct_serial = (uint32_t)serial;
+    s->direct_sent = false;
+    pthread_mutex_lock(&s->cfg_lock);
+    s->cfg_hdr_enabled = hdr == JNI_TRUE;
+    s->cfg_hdr10_supported = s->cfg_hdr_enabled; /* Checked on the target display in Java. */
+    pthread_mutex_unlock(&s->cfg_lock);
+    return start_pipeline(env, s, surface, NULL, callback, -1, false) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_anland_consumer_Native_nativeDisplayResourcesUnavailable(
+    JNIEnv *env, jclass clazz, jlong parent, jlong epoch, jint id, jint serial)
+{
+    if (parent)
+        send_secondary_resources(STATE(parent), epoch, (uint32_t)id, (uint32_t)serial, NULL);
+}
+
+JNIEXPORT void JNICALL
+Java_com_anland_consumer_Native_nativeDisplayEvent(
+    JNIEnv *env, jclass clazz, jlong handle, jlong epoch, jint action, jint id,
+    jint width, jint height, jint refresh, jint announcement, jboolean hdr)
+{
+    struct consumer_state *s = STATE(handle);
+    if (!s || width < 0 || height < 0 || width > UINT16_MAX || height > UINT16_MAX || refresh < 0)
         return;
-
-    if (!api_loaded) {
-        if (anw_api_load(&api) < 0) {
-            LOGE("failed to load ANativeWindow hidden API");
-            return;
-        }
-        api_loaded = true;
-    }
-
-    pthread_mutex_lock(&s->lock);
-
-    if (s->running) {
-        s->running = false;
-        pthread_mutex_unlock(&s->lock);
-        pthread_join(s->render_thread, NULL);
-        pthread_mutex_lock(&s->lock);
-    }
-
-    if (s->ctx) {
-        pthread_mutex_lock(&s->input_lock);
-        disconnect(s->ctx);
-        s->ctx = NULL;
-        pthread_mutex_unlock(&s->input_lock);
-    }
-    s->motion_has_last = false;
-    cleanup_dmabufs(s);
-
-    if (s->window) {
-        ANativeWindow_release(s->window);
-        s->window = NULL;
-    }
-
-    s->window = ANativeWindow_fromSurface(env, surface);
-    if (!s->window) {
-        LOGE("ANativeWindow_fromSurface failed");
-        pthread_mutex_unlock(&s->lock);
-        return;
-    }
-
-    /* Save JVM (process-global) and this instance's clipboard callback target. */
-    if (!g_jvm) {
-        (*env)->GetJavaVM(env, &g_jvm);
-    }
-    if (s->clipboard_obj) {
-        (*env)->DeleteGlobalRef(env, s->clipboard_obj);
-    }
-    /* Static natives have no `thiz`; the Java layer passes the object whose
-     * nativeSetClipboardText / nativeClipListening / nativeClipboardSync the
-     * event thread calls back into (the Clipboard instance). */
-    s->clipboard_obj = (*env)->NewGlobalRef(env, clipboardTarget);
-
-    /* Owning MainActivity for the fallback callback (see on_fallback). */
-    if (s->activity_obj) {
-        (*env)->DeleteGlobalRef(env, s->activity_obj);
-    }
-    s->activity_obj = activityTarget ? (*env)->NewGlobalRef(env, activityTarget) : NULL;
-
-    s->running = true;
-    s->need_reconnect = true;
-    s->connect_failures = 0;
-    s->daemon_lost_reported = false;
-    pthread_create(&s->render_thread, NULL, render_thread_func, s);
-
-    /* Audio streams live independently of the connection; the render thread attaches
-     * the fd via audio_set_ctx() once connected. */
-    audio_start(s->audio);
-
-    pthread_mutex_unlock(&s->lock);
+    const struct InputEvent event = {
+        .type = INPUT_TYPE_DISPLAY_EVENT,
+        .display_event = {
+            .id = (uint32_t)id, .refresh_mhz = (uint32_t)refresh,
+            .width = (uint16_t)width, .height = (uint16_t)height,
+            .action = (uint8_t)action,
+            .format = hdr == JNI_TRUE ? AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM
+                                      : AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+            .announcement = (uint16_t)announcement,
+        },
+    };
+    pthread_mutex_lock(&s->input_lock);
+    if (s->transport_active && (jlong)s->transport_epoch == epoch && s->ctx)
+        push_input_event(s->ctx, &event);
+    pthread_mutex_unlock(&s->input_lock);
 }
 
 JNIEXPORT void JNICALL
@@ -1532,60 +1969,23 @@ Java_com_anland_consumer_Native_nativeStop(
     JNIEnv *env, jclass clazz, jlong handle)
 {
     struct consumer_state *s = STATE(handle);
+    if (s)
+        stop_pipeline(env, s);
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_anland_consumer_Native_nativeActiveTransportEpoch(
+    JNIEnv *env, jclass clazz, jlong handle)
+{
+    (void)env; (void)clazz;
+    struct consumer_state *s = STATE(handle);
     if (!s)
-        return;
-
-    pthread_mutex_lock(&s->lock);
-
-    if (s->running) {
-        s->running = false;
-        pthread_mutex_unlock(&s->lock);
-        pthread_join(s->render_thread, NULL);
-        pthread_mutex_lock(&s->lock);
-    }
-
-    /* Stop audio before the ctx (and its fd) is torn down. */
-    audio_set_ctx(s->audio, NULL);
-    audio_stop(s->audio);
-
-    if (s->ctx) {
-        stop_event_thread(s);
-        join_event_thread(s);
-        topapp_restore_tree(s); /* stopping the pipeline ends the boost */
-        pthread_mutex_lock(&s->input_lock);
-        disconnect(s->ctx);
-        s->ctx = NULL;
-        pthread_mutex_unlock(&s->input_lock);
-    } else {
-        topapp_restore_tree(s);
-    }
-
-    // Disable clip listener on Java side
-    if (g_jvm && s->clipboard_obj) {
-        JNIEnv *env2 = NULL;
-        bool attached = false;
-        if ((*g_jvm)->GetEnv(g_jvm, (void **)&env2, JNI_VERSION_1_6) == JNI_EDETACHED) {
-            if ((*g_jvm)->AttachCurrentThread(g_jvm, &env2, NULL) == 0)
-                attached = true;
-        }
-        if (env2) {
-            jclass cls = (*env2)->GetObjectClass(env2, s->clipboard_obj);
-            jmethodID mid = (*env2)->GetMethodID(env2, cls, "nativeClipListening", "(Z)V");
-            if (mid)
-                (*env2)->CallVoidMethod(env2, s->clipboard_obj, mid, JNI_FALSE);
-        }
-        if (attached)
-            (*g_jvm)->DetachCurrentThread(g_jvm);
-    }
-
-    cleanup_dmabufs(s);
-
-    if (s->window) {
-        ANativeWindow_release(s->window);
-        s->window = NULL;
-    }
-
-    pthread_mutex_unlock(&s->lock);
+        return 0;
+    pthread_mutex_lock(&s->ctx_lock);
+    jlong epoch = s->running && s->transport_active && s->ctx && get_data_fd(s->ctx) >= 0
+                  ? (jlong)s->transport_epoch : 0;
+    pthread_mutex_unlock(&s->ctx_lock);
+    return epoch;
 }
 
 JNIEXPORT void JNICALL
@@ -1643,7 +2043,8 @@ Java_com_anland_consumer_Native_nativeSendKey(
 
 JNIEXPORT void JNICALL
 Java_com_anland_consumer_Native_nativeSendMouseMotion(
-    JNIEnv *env, jclass clazz, jlong handle, jfloat x, jfloat y, jfloat dx, jfloat dy)
+    JNIEnv *env, jclass clazz, jlong handle, jfloat x, jfloat y, jfloat dx, jfloat dy,
+    jboolean relative)
 {
     struct consumer_state *s = STATE(handle);
     if (!s)
@@ -1655,17 +2056,18 @@ Java_com_anland_consumer_Native_nativeSendMouseMotion(
         return;
     }
 
-    if (dx == 0.0f && dy == 0.0f && s->motion_has_last) {
+    // The direct-display host already resolves deltas and resets them on entry.
+    if (!s->direct_parent && !relative && dx == 0.0f && dy == 0.0f && s->motion_has_last) {
         dx = x - s->motion_last_x;
         dy = y - s->motion_last_y;
     }
 
     s->motion_last_x = x;
     s->motion_last_y = y;
-    s->motion_has_last = true;
+    s->motion_has_last = !relative;
 
     struct InputEvent ev = {
-        .type = INPUT_TYPE_POINTER_MOTION,
+        .type = relative ? INPUT_TYPE_POINTER_RELATIVE : INPUT_TYPE_POINTER_MOTION,
         .pointer_motion = { .x = x, .y = y, .dx = dx, .dy = dy },
     };
     push_input_event(s->ctx, &ev);
@@ -1774,29 +2176,39 @@ Java_com_anland_consumer_Native_nativeSendTabletSample(
     pthread_mutex_unlock(&s->input_lock);
 }
 
-JNIEXPORT void JNICALL
+JNIEXPORT jboolean JNICALL
 Java_com_anland_consumer_Native_nativeSendClipboard(
-    JNIEnv *env, jclass clazz, jlong handle, jbyteArray data)
+    JNIEnv *env, jclass clazz, jlong handle, jlong epoch, jbyteArray data)
 {
+    (void)clazz;
     struct consumer_state *s = STATE(handle);
-    if (!s)
-        return;
+    if (!s || !epoch || !data)
+        return JNI_FALSE;
 
     jsize len = (*env)->GetArrayLength(env, data);
     if (len <= 0)
-        return;
+        return JNI_FALSE;
 
     char *buf = malloc(len);
     if (!buf)
-        return;
+        return JNI_FALSE;
     (*env)->GetByteArrayRegion(env, data, 0, len, (jbyte *)buf);
+    if (clear_jni_exception(env)) {
+        free(buf);
+        return JNI_FALSE;
+    }
 
     struct InputEvent ev = {
         .type = INPUT_TYPE_CLIPBOARD,
         .clipboard = { .size = (uint32_t)len },
     };
-    send_input_payload(s, &ev, buf, len);
+    pthread_mutex_lock(&s->input_lock);
+    bool sent = s->running && s->transport_active && s->transport_epoch == (uint64_t)epoch
+                && s->ctx && get_data_fd(s->ctx) >= 0
+                && push_input_event_with_length(s->ctx, &ev, buf, len) == 0;
+    pthread_mutex_unlock(&s->input_lock);
     free(buf);
+    return sent ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
@@ -1804,7 +2216,7 @@ Java_com_anland_consumer_Native_nativeSendTextInput(
     JNIEnv *env, jclass clazz, jlong handle, jbyteArray data)
 {
     struct consumer_state *s = STATE(handle);
-    if (!s)
+    if (!s || !data)
         return;
 
     jsize len = (*env)->GetArrayLength(env, data);
@@ -1815,6 +2227,10 @@ Java_com_anland_consumer_Native_nativeSendTextInput(
     if (!buf)
         return;
     (*env)->GetByteArrayRegion(env, data, 0, len, (jbyte *)buf);
+    if (clear_jni_exception(env)) {
+        free(buf);
+        return;
+    }
 
     struct InputEvent ev = {
         .type = INPUT_TYPE_TEXT_INPUT,

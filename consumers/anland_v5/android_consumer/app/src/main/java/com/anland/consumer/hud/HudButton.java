@@ -7,6 +7,7 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Predicate;
 
 /**
  * Model representing a single customizable on-screen widget (Button, TrackPoint, Super Gesture).
@@ -46,13 +47,36 @@ public final class HudButton {
     public int heightDp = 40;
     /** Inner padding for WIDGET_GROUP, in dp. */
     public int padDp = 8;
+    // Zalith-style 8 button corner shapes:
+    // 1: Top-Left, 2: Top-Right, 3: Bottom-Left, 4: Bottom-Right,
+    // 5: Left Both, 6: Right Both, 7: All 4 Corners (default), 8: None (Sharp 90deg)
+    public static final int CORNER_TOP_LEFT = 1;
+    public static final int CORNER_TOP_RIGHT = 2;
+    public static final int CORNER_BOTTOM_LEFT = 3;
+    public static final int CORNER_BOTTOM_RIGHT = 4;
+    public static final int CORNER_LEFT_BOTH = 5;
+    public static final int CORNER_RIGHT_BOTH = 6;
+    public static final int CORNER_ALL = 7;
+    public static final int CORNER_NONE = 8;
+    public int cornerShape = CORNER_ALL;
+
     public int cornerRadiusDp = 8;
     public float opacity = 0.85f;
 
     // Styling colors (ARGB hex)
-    public int bgColor = 0xE62A2B3D;
+    public int bgColor = 0xFF424242; // Alight Motion dark charcoal C23C479
     public int textColor = 0xFFFFFFFF;
-    public int activeColor = 0xFF80DEEA;
+    public int activeColor = 0xFFA39CB8; // Lilac pastel C23C479
+    public int borderStrokeWidthDp = 1;  // 0 = none, 1..10 dp
+    public int borderColor = 0xFFFFFFFF; // Clean white border default
+    public String iconId = null;         // Pure vector icon identifier (e.g. "save", "copy", "up"...)
+    public int styleVariant = 0;         // Widget-specific visual variant (0=default/minimal, 1=classic/matte, 2=outline/glass)
+
+    // Text Alignment: 0 = Center (default), 1 = Left, 2 = Right
+    public static final int ALIGN_CENTER = 0;
+    public static final int ALIGN_LEFT = 1;
+    public static final int ALIGN_RIGHT = 2;
+    public int textAlign = ALIGN_CENTER;
 
     // Action mappings
     public HudAction action = new HudAction();
@@ -145,11 +169,17 @@ public final class HudButton {
         obj.put("pos_y_pct", posYPercent);
         obj.put("width_dp", widthDp);
         obj.put("height_dp", heightDp);
+        obj.put("corner_shape", cornerShape);
         obj.put("corner_radius_dp", cornerRadiusDp);
         obj.put("opacity", opacity);
         obj.put("bg_color", bgColor);
         obj.put("text_color", textColor);
         obj.put("active_color", activeColor);
+        obj.put("border_stroke_width_dp", borderStrokeWidthDp);
+        obj.put("border_color", borderColor);
+        if (iconId != null) obj.put("icon_id", iconId);
+        obj.put("style_variant", styleVariant);
+        obj.put("text_align", textAlign);
         obj.put("action", action.toJSON());
         obj.put("send_on_release", sendOnRelease);
         if (popupAction != null) {
@@ -204,21 +234,37 @@ public final class HudButton {
         b.posYPercent = (float) obj.optDouble("pos_y_pct", 0.5);
         b.widthDp = obj.optInt("width_dp", 64);
         b.heightDp = obj.optInt("height_dp", 40);
+        b.cornerShape = obj.optInt("corner_shape", CORNER_ALL);
         b.cornerRadiusDp = obj.optInt("corner_radius_dp", 8);
         b.opacity = (float) obj.optDouble("opacity", 0.85);
-        b.bgColor = obj.optInt("bg_color", 0xE62A2B3D);
+        b.bgColor = obj.optInt("bg_color", 0xFF424242);
         b.textColor = obj.optInt("text_color", 0xFFFFFFFF);
-        b.activeColor = obj.optInt("active_color", 0xFF80DEEA);
-        b.action = HudAction.fromJSON(obj.optJSONObject("action"));
+        b.activeColor = obj.optInt("active_color", 0xFFA39CB8);
+        b.borderStrokeWidthDp = obj.optInt("border_stroke_width_dp", 1);
+        b.borderColor = obj.optInt("border_color", 0xFFFFFFFF);
+        if (obj.has("icon_id")) b.iconId = obj.optString("icon_id", null);
+        b.styleVariant = obj.optInt("style_variant", 0);
+        b.textAlign = obj.optInt("text_align", ALIGN_CENTER);
+        JSONObject primary = obj.optJSONObject("action");
+        b.action = HudAction.fromJSON(primary);
+        if (HudVectorIcons.ICON_REFRESH.equals(b.iconId)
+                && ProjectionAction.fromBinding(b.action) == ProjectionAction.ROTATE
+                && ProjectionAction.PREVIOUS_REFRESH_COMMAND.equals(primary.optString("command")))
+            b.iconId = HudVectorIcons.ICON_ROTATE;
         if (obj.has("popup_action")) {
-            b.popupAction = HudAction.fromJSON(obj.optJSONObject("popup_action"));
+            b.popupAction = dropRemovedProjectionAction(HudAction.fromJSON(obj.optJSONObject("popup_action")));
         }
         if (obj.has("long_press_action")) {
             JSONObject longAction = obj.optJSONObject("long_press_action");
-            b.longPressAction = longAction == null ? null : HudAction.fromJSON(longAction);
+            b.longPressAction = longAction == null ? null : dropRemovedProjectionAction(HudAction.fromJSON(longAction));
         } else if (WIDGET_STANDARD.equals(b.widgetType) && b.isVirtualKeyboardToggle()) {
             // Preserve the old hard-coded keyboard hold as an ordinary editable binding.
             b.longPressAction = HudAction.system("toggle_hud_hidden");
+        }
+        if (isRemovedTabletAction(b.action)) {
+            if (WIDGET_STANDARD.equals(b.widgetType) && b.popupAction == null && b.longPressAction == null)
+                return null;
+            b.action = HudAction.key(0);
         }
         b.longPressMs = Math.max(LONG_PRESS_MIN_MS,
                 Math.min(LONG_PRESS_MAX_MS, obj.optInt("long_press_ms", 1000)));
@@ -226,14 +272,14 @@ public final class HudButton {
         b.sendOnRelease = obj.optBoolean("send_on_release",
                 ((b.popupAction != null || b.longPressAction != null) && !b.action.repeat));
 
-        if (obj.has("swipe_left")) b.swipeLeftAction = HudAction.fromJSON(obj.optJSONObject("swipe_left"));
-        if (obj.has("swipe_right")) b.swipeRightAction = HudAction.fromJSON(obj.optJSONObject("swipe_right"));
-        if (obj.has("swipe_up")) b.swipeUpAction = HudAction.fromJSON(obj.optJSONObject("swipe_up"));
-        if (obj.has("swipe_down")) b.swipeDownAction = HudAction.fromJSON(obj.optJSONObject("swipe_down"));
-        if (obj.has("dpad_up")) b.dpadUpAction = HudAction.fromJSON(obj.optJSONObject("dpad_up"));
-        if (obj.has("dpad_down")) b.dpadDownAction = HudAction.fromJSON(obj.optJSONObject("dpad_down"));
-        if (obj.has("dpad_left")) b.dpadLeftAction = HudAction.fromJSON(obj.optJSONObject("dpad_left"));
-        if (obj.has("dpad_right")) b.dpadRightAction = HudAction.fromJSON(obj.optJSONObject("dpad_right"));
+        if (obj.has("swipe_left")) b.swipeLeftAction = dropRemovedProjectionAction(HudAction.fromJSON(obj.optJSONObject("swipe_left")));
+        if (obj.has("swipe_right")) b.swipeRightAction = dropRemovedProjectionAction(HudAction.fromJSON(obj.optJSONObject("swipe_right")));
+        if (obj.has("swipe_up")) b.swipeUpAction = dropRemovedProjectionAction(HudAction.fromJSON(obj.optJSONObject("swipe_up")));
+        if (obj.has("swipe_down")) b.swipeDownAction = dropRemovedProjectionAction(HudAction.fromJSON(obj.optJSONObject("swipe_down")));
+        if (obj.has("dpad_up")) b.dpadUpAction = dropRemovedProjectionAction(HudAction.fromJSON(obj.optJSONObject("dpad_up")));
+        if (obj.has("dpad_down")) b.dpadDownAction = dropRemovedProjectionAction(HudAction.fromJSON(obj.optJSONObject("dpad_down")));
+        if (obj.has("dpad_left")) b.dpadLeftAction = dropRemovedProjectionAction(HudAction.fromJSON(obj.optJSONObject("dpad_left")));
+        if (obj.has("dpad_right")) b.dpadRightAction = dropRemovedProjectionAction(HudAction.fromJSON(obj.optJSONObject("dpad_right")));
         b.swipeThresholdDp = obj.optInt("swipe_threshold_dp", 30);
 
         b.trackpointSensitivity = (float) obj.optDouble("trackpoint_sensitivity", 1.5);
@@ -285,6 +331,60 @@ public final class HudButton {
                 && "toggle_hud_hidden".equals(action.systemCommand);
     }
 
+    /** Keep mixed bindings usable when only their projection action is unavailable. */
+    public boolean isProjectionOnlyAction() {
+        return hasActionMatching(HudButton::isProjectionOnly)
+                && !hasActionMatching(action -> !isProjectionOnly(action));
+    }
+
+    public boolean hasDimLockAction() {
+        return hasProjectionAction(ProjectionAction.DIM_LOCK);
+    }
+
+    boolean hasProjectionAction(ProjectionAction action) {
+        return hasActionMatching(binding -> ProjectionAction.fromBinding(binding) == action);
+    }
+
+    private static boolean isProjectionOnly(HudAction binding) {
+        ProjectionAction action = ProjectionAction.fromBinding(binding);
+        return action != null && action != ProjectionAction.SETTINGS;
+    }
+
+    private boolean hasActionMatching(Predicate<HudAction> predicate) {
+        switch (widgetType) {
+            case WIDGET_STANDARD:
+                return matches(action, predicate) || matches(popupAction, predicate)
+                        || matches(longPressAction, predicate);
+            case WIDGET_SUPER_GESTURE:
+                return matches(action, predicate) || matches(swipeLeftAction, predicate)
+                        || matches(swipeRightAction, predicate) || matches(swipeUpAction, predicate)
+                        || matches(swipeDownAction, predicate);
+            case WIDGET_DPAD:
+                return matches(dpadUpAction, predicate) || matches(dpadDownAction, predicate)
+                        || matches(dpadLeftAction, predicate) || matches(dpadRightAction, predicate);
+            case WIDGET_GROUP:
+                for (HudButton child : children)
+                    if (child.hasActionMatching(predicate)) return true;
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isRemovedTabletAction(HudAction action) {
+        return action != null && HudAction.TYPE_SYSTEM.equals(action.type)
+                && ProjectionAction.REMOVED_TABLET_COMMAND.equals(action.systemCommand);
+    }
+
+    private static HudAction dropRemovedProjectionAction(HudAction action) {
+        return isRemovedTabletAction(action) ? null : action;
+    }
+
+    private static boolean matches(HudAction action, Predicate<HudAction> predicate) {
+        return action != null && (!HudAction.TYPE_KEY.equals(action.type) || action.code != 0)
+                && predicate.test(action);
+    }
+
     public HudButton duplicate() {
         HudButton d = new HudButton();
         d.id = UUID.randomUUID().toString();
@@ -294,11 +394,17 @@ public final class HudButton {
         d.posYPercent = Math.min(0.95f, this.posYPercent + 0.04f);
         d.widthDp = this.widthDp;
         d.heightDp = this.heightDp;
+        d.cornerShape = this.cornerShape;
         d.cornerRadiusDp = this.cornerRadiusDp;
         d.opacity = this.opacity;
         d.bgColor = this.bgColor;
         d.textColor = this.textColor;
         d.activeColor = this.activeColor;
+        d.borderStrokeWidthDp = this.borderStrokeWidthDp;
+        d.borderColor = this.borderColor;
+        d.iconId = this.iconId;
+        d.styleVariant = this.styleVariant;
+        d.textAlign = this.textAlign;
         d.action = this.action.copy();
         d.sendOnRelease = this.sendOnRelease;
         if (this.popupAction != null) d.popupAction = copyAction(this.popupAction);

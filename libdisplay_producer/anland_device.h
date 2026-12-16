@@ -49,6 +49,7 @@ extern "C" {
 #define ANLAND_DEVICE_MAX_PAYLOAD_SIZE (1024 * 1024)
 
 typedef struct anland_device anland_device;
+struct screen_info;
 
 /* ---- output / connector (mirrors drmModeConnector + modes) ---- */
 
@@ -56,7 +57,7 @@ typedef struct anland_device_output {
     char     name[ANLAND_DEVICE_MAX_NAME];
     uint32_t width;        /* logical (consumer native) resolution */
     uint32_t height;
-    uint32_t format;       /* 1 = ABGR8888 (protocol convention) */
+    uint32_t format;       /* consumer HAL layout: 1/2/5 (8-bit), 43 (RGB10A2) */
     uint32_t refresh_mhz;  /* milli-Hz */
     bool     connected;    /* false while consumer absent (fallback) */
     bool     primary;
@@ -95,6 +96,20 @@ enum {
     ANLAND_DEVICE_IN_TABLET_POSITION = 14,
     ANLAND_DEVICE_IN_TABLET_TILT     = 15,
     ANLAND_DEVICE_IN_TABLET_FRAME    = 16,
+    ANLAND_DEVICE_IN_DISPLAY_EVENT   = 17,
+    ANLAND_DEVICE_IN_POINTER_RELATIVE = 18,
+};
+
+/* Display hotplug action codes carried by ANLAND_DEVICE_IN_DISPLAY_EVENT. */
+enum {
+    ANLAND_DEVICE_DISPLAY_EVENT_ADD    = 1,
+    ANLAND_DEVICE_DISPLAY_EVENT_UPDATE = 2,
+    ANLAND_DEVICE_DISPLAY_EVENT_REMOVE = 3,
+};
+
+/* Number of fds delivered for ANLAND_DEVICE_SERVICE_DISPLAY. */
+enum {
+    ANLAND_DEVICE_DISPLAY_DIRECT_FDS = 4,
 };
 
 /* Touch/button action codes carried by ANLAND_DEVICE_IN_TOUCH /
@@ -107,7 +122,8 @@ enum {
 
 /* Service identifiers for anland_device_request_resources(). */
 enum {
-    ANLAND_DEVICE_SERVICE_CAMERA = 1,
+    ANLAND_DEVICE_SERVICE_CAMERA  = 1,
+    ANLAND_DEVICE_SERVICE_DISPLAY = 2,
 };
 
 /* Flags for anland_device_scheduling(). */
@@ -121,6 +137,12 @@ enum {
     /* Force-enable Android pointer capture while a Wayland client holds an
      * active pointer lock / confinement; 0 = release. */
     ANLAND_DEVICE_VAR_CAPTURE_MOUSE = 1,
+    ANLAND_DEVICE_VAR_EXTENDED_DISPLAY = 2,
+};
+
+enum {
+    ANLAND_DEVICE_EXTENDED_DISPLAY_AVAILABLE = 0x01,
+    ANLAND_DEVICE_EXTENDED_DISPLAY_HDR10     = 0x02,
 };
 
 typedef struct anland_device_input {
@@ -135,7 +157,13 @@ typedef struct anland_device_input {
         struct { uint32_t size; } clipboard;   /* payload via anland_device_read_input */
         struct { uint32_t size; } text_input;  /* payload via anland_device_read_input */
         struct { uint32_t action; int32_t value; } input_action;
-        struct { uint32_t type; uint32_t fdnum; } resource; /* fds via anland_device_read_fds */
+        struct { uint32_t type, fdnum, id, serial; } resource; /* fds via anland_device_read_fds */
+        struct {
+            uint32_t id, refresh_mhz;
+            uint16_t width, height;
+            uint8_t action, format;
+            uint16_t announcement;
+        } display_event;
         struct { uint32_t tool_id, tool_type, capabilities, device_id; } tablet_tool;
         struct { uint32_t tool_id; float x, y, pressure; } tablet_position;
         struct { uint32_t tool_id; float tilt_x, tilt_y, distance; } tablet_tilt;
@@ -168,6 +196,9 @@ typedef void (*anland_device_pre_release_cb)(void *userdata);
 anland_device *anland_device_open(const char *socket_path);
 /* Connector may be absent; geometry remains unknown until connect succeeds. */
 anland_device *anland_device_open_deferred(const char *socket_path);
+/* Takes the four display service fds on success and failure. */
+anland_device *anland_device_open_from_fds(const int *fds, const struct screen_info *info,
+                                           const char *name);
 
 /* The daemon socket the device actually connected to ("" when unknown). Callers
  * that pass a hint should log this instead of the path they requested. */
@@ -177,6 +208,14 @@ void anland_device_close(anland_device *dev);
 
 /* True once a consumer session is up (not in fallback). */
 bool anland_device_is_connected(const anland_device *dev);
+/* Consumer's optional SDR reference white within HDR, in nits (80..500).
+ * Defaults to 203 on every new session and for old apps. Set by the existing
+ * ACTION input when polled; does not change the consumer's HDR/SDR mode. */
+uint32_t anland_device_hdr_sdr_white_nits(const anland_device *dev);
+/* Independent gain for native HDR content only, in percent (50..200).
+ * Defaults to 100 for each new session; updated by optional HDRG ACTION input.
+ * Does not change SDR reference white or the output color mode. */
+uint32_t anland_device_hdr_content_gain_percent(const anland_device *dev);
 /* Poll target-ready and peer hangups together without consuming any bytes.
  * 1 ready / 0 pending / -1 lost (fallback callback run); timeout is per-call.
  * Detects closure before the first target as well as during normal ACK waits. */
@@ -206,6 +245,9 @@ anland_device_connect_result(anland_device *dev);
  * it was handed (e.g. an EGL/dmabuf import failure). Deliberately does NOT fire
  * the fallback callback — the caller already knows it dropped the session. */
 void anland_device_force_fallback(anland_device *dev);
+
+/* True for daemon-backed primary devices; false for direct secondary devices. */
+bool anland_device_is_primary(const anland_device *dev);
 
 /* True while the daemon control connection is still usable. False means the daemon
  * died or restarted: the device can no longer reach a consumer and must be closed
@@ -240,6 +282,9 @@ int anland_device_data_fd(anland_device *dev);
 int anland_device_buffer_ready_fd(anland_device *dev);
 /* Audio socketpair endpoint (playback+capture PCM), or -1 in fallback. */
 int anland_device_audio_fd(anland_device *dev);
+/* Direct secondary fence socketpair endpoint for event-loop EOF watching (even
+ * before anland_device_connect() completes); returns -1 on primary/closed devices. */
+int anland_device_direct_fence_fd(anland_device *dev);
 
 /* ---- connector / CRTC enum ---- */
 
@@ -258,7 +303,9 @@ int anland_device_get_fb(anland_device *dev, int index, anland_device_fb_t *fb);
 
 /* Additive native-import view: format is DRM fourcc, not the legacy protocol
  * value in get_fb(). Owned fd is always CLOEXEC. Other fields/ownership match
- * get_fb(). Existing consumers retain their original format semantics. */
+ * get_fb(). Existing consumers retain their original format semantics.
+ * HAL 43 maps to ABGR2101010 storage only; a backend must separately validate
+ * its HDR policy and full color pipeline before accepting the app's PQ target. */
 int anland_device_get_drm_fb(anland_device *dev, int index, anland_device_fb_t *fb);
 
 /* Index the consumer selected for the current frame (shm page). Clamped into
