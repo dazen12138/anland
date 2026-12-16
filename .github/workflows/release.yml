@@ -25,13 +25,39 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Download artifacts
-        uses: actions/download-artifact@v7
+      # build.yml 上传的 APK 用了 upload-artifact@v7 的 archive: false（非压缩单文件），
+      # 只有 download-artifact@v8 能读取，v7 会把它当成 zip 解压而报
+      # "Unable to download and extract artifact"。
+      - name: Download APK
+        uses: actions/download-artifact@v8
+        with:
+          name: anland-v5.apk
+          path: dist
 
-      - name: Package magisk module
-        # Magisk installs modules from a zip with module.prop at its root,
-        # so zip the artifact directory's contents (mirrors build_magisk_module.sh).
-        run: cd anland-daemon && zip -r ../anland-daemon.zip . && cd ..
+      - name: Download daemon
+        uses: actions/download-artifact@v8
+        with:
+          name: anland-daemon
+          path: anland-daemon
+
+      - name: Package release files
+        run: |
+          set -euo pipefail
+          ls -lR dist anland-daemon
+          # 非压缩 artifact 下载后的文件名取自 Content-Disposition，不写死路径：
+          # 直接从下载目录里找唯一的 .apk，统一成 anland-v5.apk 供发布使用。
+          APK=$(find dist -type f -name '*.apk' | head -n 1)
+          if [ -z "$APK" ]; then
+            echo "::error::未找到已下载的 anland-v5 APK"
+            exit 1
+          fi
+          cp "$APK" anland-v5.apk
+          # Magisk installs modules from a zip with module.prop at its root,
+          # so zip the artifact directory's contents (mirrors build_magisk_module.sh).
+          cd anland-daemon
+          zip -r ../anland-daemon.zip .
+          cd ..
+          ls -l anland-v5.apk anland-daemon.zip
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
@@ -39,5 +65,5 @@ jobs:
           name: ${{ github.ref_name }}
           generate_release_notes: true
           files: |
-            anland-v5/anland-v5.apk
+            anland-v5.apk
             anland-daemon.zip
