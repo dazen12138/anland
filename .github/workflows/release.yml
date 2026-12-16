@@ -2,68 +2,365 @@ name: Release
 
 on:
   push:
-    tags:
-      - '*'
+    branches:
+      - main
+      - legacy
+      - dev/legacy
+  workflow_dispatch:
+    # 手动触发时可勾选要构建的额外产物及是否发布 Release，默认都不构建（anland-v5 始终构建）
+    inputs:
+      build_tracy:
+        description: '构建 anland-v5-tracy（性能分析客户端）'
+        type: boolean
+        default: false
+      build_daemon:
+        description: '构建 anland-daemon / Magisk 模块'
+        type: boolean
+        default: false
+      publish_release:
+        description: '发布 Release'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
-  build:
-    uses: ./.github/workflows/build.yml
-    # build.yml 的两个产物开关默认 false；发版需要 daemon（下面要打 Magisk 模块 zip），
-    # 与改动前一致也构建 tracy（不需要时把 build_tracy 改成 false 即可省一次构建）。
-    with:
-      build_tracy: true
-      build_daemon: true
-    # 把仓库 secrets 透传给可复用工作流，build.yml 才能从 KEYSTORE_BASE64 还原发布签名。
-    # 未配置这些 secrets 时 build.yml 会自动退回 debug keystore。
-    secrets: inherit
-
-  release:
-    needs: build
+  # 读取 version.properties 中的版本号，并按触发方式决定构建哪些产物、
+  # 组装 build-apk 的 matrix。
+  # - workflow_dispatch：使用勾选项（默认 false）
+  # - push：没有勾选框，沿用原行为（只构建 plain，不发布 Release）
+  prepare:
     runs-on: ubuntu-latest
-
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      build_tracy: ${{ steps.plan.outputs.build_tracy }}
+      build_daemon: ${{ steps.plan.outputs.build_daemon }}
+      publish_release: ${{ steps.plan.outputs.publish_release }}
     steps:
-      # build.yml 上传的 APK 用了 upload-artifact@v7 的 archive: false（非压缩单文件），
-      # 只有 download-artifact@v8 能读取，v7 会把它当成 zip 解压而报
-      # "Unable to download and extract artifact"。
-      - name: Download APK
-        uses: actions/download-artifact@v8
-        with:
-          name: anland-v5.apk
-          path: dist
+      - uses: actions/checkout@v7
 
-      - name: Download daemon
-        uses: actions/download-artifact@v8
-        with:
-          name: anland-daemon
-          path: anland-daemon
-
-      - name: Package release files
+      - name: Plan build
+        id: plan
+        env:
+          INPUT_BUILD_TRACY: ${{ inputs.build_tracy }}
+          INPUT_BUILD_DAEMON: ${{ inputs.build_daemon }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
         run: |
           set -euo pipefail
-          ls -lR dist anland-daemon
-          # 非压缩 artifact 下载后的文件名取自 Content-Disposition，不写死路径：
-          # 直接从下载目录里找唯一的 .apk，统一成 anland-v5.apk 供发布使用。
-          APK=$(find dist -type f -name '*.apk' | head -n 1)
-          if [ -z "$APK" ]; then
-            echo "::error::未找到已下载的 anland-v5 APK"
+
+          VERSION=$(sed -n 's/^APP_VERSION_NAME=//p' consumers/anland_v5/android_consumer/version.properties | tail -n 1 | tr -d '\r[:space:]')
+          if [ -z "$VERSION" ]; then
+            echo "::error::version.properties 中没有配置 APP_VERSION_NAME"
             exit 1
           fi
-          cp "$APK" anland-v5.apk
+
+          # push 触发的 inputs 是空字符串；显式传入的 false 也是非空，可据此区分
+          BUILD_TRACY="${INPUT_BUILD_TRACY:-false}"
+          BUILD_DAEMON="${INPUT_BUILD_DAEMON:-false}"
+          PUBLISH_RELEASE="${INPUT_PUBLISH_RELEASE:-false}"
+
+          PLAIN=$(jq -nc --arg task assemblePlainRelease --arg name "Anland-v${VERSION}" --arg apk "plain/release/app-plain-release.apk" \
+            '{task: $task, name: $name, apk: $apk}')
+          TRACY=$(jq -nc --arg task assembleTracyRelease --arg name "Anland-tracy-v${VERSION}" --arg apk "tracy/release/app-tracy-release.apk" \
+            '{task: $task, name: $name, apk: $apk}')
+          if [ "$BUILD_TRACY" = "true" ]; then
+            MATRIX="{\"include\":[$PLAIN,$TRACY]}"
+          else
+            MATRIX="{\"include\":[$PLAIN]}"
+          fi
+
+          {
+            echo "version=$VERSION"
+            echo "matrix=$MATRIX"
+            echo "build_tracy=$BUILD_TRACY"
+            echo "build_daemon=$BUILD_DAEMON"
+            echo "publish_release=$PUBLISH_RELEASE"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### 构建计划"
+            echo ""
+            echo "| 产物 | 构建 |"
+            echo "| --- | --- |"
+            echo "| Anland-v${VERSION}.apk | ✅ |"
+            echo "| Anland-tracy-v${VERSION}.apk | $([ "$BUILD_TRACY" = "true" ] && echo "✅" || echo "⏭️ 跳过") |"
+            echo "| Anland-daemon-v${VERSION}.zip | $([ "$BUILD_DAEMON" = "true" ] && echo "✅" || echo "⏭️ 跳过") |"
+            echo "| 发布 Release（tag ${VERSION}） | $([ "$PUBLISH_RELEASE" = "true" ] && echo "✅" || echo "⏭️ 跳过") |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build-apk:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      # Anland-v5 始终构建；tracy（性能分析客户端，见 app/build.gradle 的
+      # product flavors，tracy flavor 额外带 Tracy 监听所需的 INTERNET 权限）
+      # 由 prepare 决定是否加入 matrix。Tracy 构建会在 configure 阶段克隆
+      # jni/CMakeLists.txt 里固定的 tag。
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # `git rev-list --count HEAD` gives versionCode, so keep full history.
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK and NDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools build-tools;34.0.0 ndk;29.0.13113456"
+          accept-android-sdk-licenses: true
+
+      - name: Set NDK_DIR environment variable
+        run: echo "NDK_DIR=$ANDROID_HOME/ndk/29.0.13113456" >> $GITHUB_ENV
+
+      - name: Decode release keystore
+        id: keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # 四个 secret 齐全才算"配置了发布签名"，缺任一个都退回 debug keystore
+          if [ -z "${KEYSTORE_BASE64:-}" ] || [ -z "${KEYSTORE_PASSWORD:-}" ] || [ -z "${KEY_ALIAS:-}" ] || [ -z "${KEY_PASSWORD:-}" ]; then
+            echo "release keystore 配置不全（KEYSTORE_BASE64 / KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD），退回 debug keystore。"
+            echo "configured_keystore=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          KEYSTORE_FILE="$RUNNER_TEMP/keystore.jks"
+          # 容忍 secret 里带换行（base64 按行折叠）或 CRLF
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_FILE"
+          if [ ! -s "$KEYSTORE_FILE" ]; then
+            echo "::error::secrets.KEYSTORE_BASE64 解码后为空，请确认它是 keystore 文件的 base64 编码，退回 debug keystore。"
+            echo "configured_keystore=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # 提前验证密码/alias 可用，避免等到 gradle 打包时才失败
+          keytool -list -keystore "$KEYSTORE_FILE" -storepass "$KEYSTORE_PASSWORD" > /dev/null
+          keytool -list -keystore "$KEYSTORE_FILE" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" > /dev/null
+          echo "configured_keystore=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "KEYSTORE_FILE=$KEYSTORE_FILE"
+            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "KEY_ALIAS=$KEY_ALIAS"
+            echo "KEY_PASSWORD=$KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+      - name: Generate debug keystore
+        if: steps.keystore.outputs.configured_keystore != 'true'
+        run: |
+          mkdir -p $HOME/.android
+          keytool -genkeypair -v -keystore $HOME/.android/debug.keystore \
+            -storepass android -alias androiddebugkey -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug, O=Android, C=US" -noprompt
+          {
+            echo "KEYSTORE_FILE=$HOME/.android/debug.keystore"
+            echo "KEYSTORE_PASSWORD=android"
+            echo "KEY_ALIAS=androiddebugkey"
+            echo "KEY_PASSWORD=android"
+          } >> "$GITHUB_ENV"
+
+      - name: Run Android unit tests
+        if: matrix.task == 'assemblePlainRelease'
+        working-directory: consumers/anland_v5/android_consumer
+        run: |
+          chmod +x gradlew
+          ./gradlew testPlainDebugUnitTest
+
+      - name: Build APK
+        working-directory: consumers/anland_v5/android_consumer
+        run: |
+          chmod +x gradlew
+          # Pass signing config as project properties on the command line instead of
+          # appending to the tracked gradle.properties, which would dirty the working
+          # tree.
+          ./gradlew ${{ matrix.task }} \
+            -Pandroid.injected.signing.store.file="$KEYSTORE_FILE" \
+            -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
+          cp app/build/outputs/apk/${{ matrix.apk }} \
+             app/build/outputs/apk/${{ matrix.name }}.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          # archive: false 时 artifact 名取自文件名（Anland-v<版本>.apk）
+          path: consumers/anland_v5/android_consumer/app/build/outputs/apk/${{ matrix.name }}.apk
+          archive: false
+          overwrite: true
+
+  build-daemon:
+    needs: prepare
+    if: needs.prepare.outputs.build_daemon == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Android SDK and NDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools build-tools;34.0.0 ndk;29.0.13113456"
+          accept-android-sdk-licenses: true
+
+      - name: Set NDK_DIR environment variable
+        run: echo "NDK_DIR=$ANDROID_HOME/ndk/29.0.13113456" >> $GITHUB_ENV
+
+      - name: Configure CMake for Android
+        run: |
+          cmake -S . -B build_daemon_android \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-30 \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build display_daemon
+        run: cmake --build build_daemon_android --target display_daemon -j$(nproc)
+
+      - name: Package Magisk module
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          cp build_daemon_android/display_daemon magisk_module/
+          chmod 755 magisk_module/display_daemon
           # Magisk installs modules from a zip with module.prop at its root,
           # so zip the artifact directory's contents (mirrors build_magisk_module.sh).
-          cd anland-daemon
-          zip -r ../anland-daemon.zip .
-          cd ..
-          ls -l anland-v5.apk anland-daemon.zip
+          (cd magisk_module && zip -r "../Anland-daemon-v${VERSION}.zip" .)
+          ls -l "Anland-daemon-v${VERSION}.zip"
+
+      - name: Upload Magisk module
+        uses: actions/upload-artifact@v7
+        with:
+          # archive: false 时 artifact 名取自文件名（Anland-v<版本>-daemon.zip）
+          path: Anland-daemon-v${{ needs.prepare.outputs.version }}.zip
+          archive: false
+          overwrite: true
+
+  publish:
+    needs: [prepare, build-apk, build-daemon]
+    if: needs.prepare.outputs.publish_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Full history and tags so the previous tag and the commits between
+          # tags can be resolved for the changelog.
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+          # 原样保留下载的文件名（daemon 本身就是 zip，不能被当作 artifact 归档解压）
+          skip-decompress: true
+
+      - name: Create tag and changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAG_EXISTS=false
+          if git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null; then
+            if [ "$(git rev-parse "refs/tags/${VERSION}^{commit}")" != "$(git rev-parse HEAD)" ]; then
+              echo "::error::tag ${VERSION} 已存在且不指向当前提交，请更新 version.properties 中的版本号"
+              exit 1
+            fi
+            echo "tag ${VERSION} 已存在且指向当前提交，复用该 tag"
+            TAG_EXISTS=true
+          fi
+          PREV_TAG=$(git describe --tags --abbrev=0 --exclude "${VERSION}" 2>/dev/null || git rev-list --max-parents=0 HEAD | tail -n 1)
+          export PREV_TAG
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          prev_tag = os.environ["PREV_TAG"]
+          version = os.environ["VERSION"]
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          def api(path):
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/{path}",
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {token}",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "anland-release-notes",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.load(resp)
+
+          commits = [
+              line.split("\t")
+              for line in git(
+                  "log", "--reverse", "--no-merges",
+                  "--pretty=format:%H%x09%s%x09%an", f"{prev_tag}..HEAD",
+              ).splitlines()
+              if line
+          ]
+
+          lines = []
+          seen = set()
+          for sha, subject, author in commits:
+              try:
+                  prs = api(f"commits/{sha}/pulls")
+              except Exception:
+                  prs = []
+              pr = next((p for p in prs if p.get("merged_at")), prs[0] if prs else None)
+              if pr:
+                  number = pr["number"]
+                  if number in seen:
+                      continue
+                  seen.add(number)
+                  lines.append(f"* {pr['title']} by @{pr['user']['login']} in #{number}")
+                  continue
+              try:
+                  login = (api(f"commits/{sha}").get("author") or {}).get("login")
+              except Exception:
+                  login = None
+              who = f"@{login}" if login else author
+              lines.append(f"* {subject} by {who} ({sha[:7]})")
+
+          body = ["## What's Changed", ""] + (lines or ["* 无新的提交"]) + [
+              "",
+              f"**Full Changelog**: https://github.com/{repo}/compare/{prev_tag}...{version}",
+          ]
+          with open("changelog.md", "w", encoding="utf-8") as f:
+              f.write("\n".join(body) + "\n")
+          PY
+          cat changelog.md >> "$GITHUB_STEP_SUMMARY"
+          if [ "$TAG_EXISTS" != "true" ]; then
+            git tag "${VERSION}"
+            git push origin "refs/tags/${VERSION}"
+          fi
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
-          name: ${{ github.ref_name }}
-          generate_release_notes: true
-          files: |
-            anland-v5.apk
-            anland-daemon.zip
+          tag_name: ${{ needs.prepare.outputs.version }}
+          name: ${{ needs.prepare.outputs.version }}
+          body_path: changelog.md
+          files: dist/*
