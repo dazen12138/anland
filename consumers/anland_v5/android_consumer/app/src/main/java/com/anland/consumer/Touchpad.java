@@ -23,8 +23,14 @@ import android.view.ViewConfiguration;
  *
  * Only three gestures are implemented: one finger moves the cursor, two fingers
  * travelling together scroll, and a quick two-finger tap is a right click.
+ * A physical clickpad press with two fingers is also a right click.
  * Anything else — a pinch, three or more fingers — is forwarded as touch, mapped
  * into a square around the cursor (see {@link #setGestureScale}).
+ *
+ * A single-button clickpad can additionally split its surface into a left and a
+ * right click zone; that split is opt-in because many users want a press
+ * anywhere on the pad to be a left click (see {@link #setClickpadRightZone}).
+ * Right-click stays available as the two-finger tap/click either way.
  *
  * The cursor itself belongs to the host: this class only reports deltas through
  * {@link Output#onMotion} and reads the current position back through
@@ -37,6 +43,11 @@ public final class Touchpad {
     static final int TOUCH_DOWN = 0;
     static final int TOUCH_UP = 1;
     static final int TOUCH_MOVE = 2;
+
+    // the left button code
+    public static final int BTN_LEFT = 0x110;
+    // the right button code
+    public static final int BTN_RIGHT = 0x111;
 
     /** Everything this class produces, and the cursor position it needs back. */
     interface Output {
@@ -72,6 +83,9 @@ public final class Touchpad {
     // Physical pads can disable synthesized taps while retaining real buttons
     // (those are delivered separately by ImmersiveMode / pointer capture).
     private boolean tapToClick = true;
+    // Clickpad left/right half split. Off by default: a press anywhere on the
+    // pad is a left click, and the two-finger tap remains the right click.
+    private boolean clickpadRightZone = false;
     private int scrollGuardMs;
     // Absolute event-time deadline rather than a per-stream latch. Long-press
     // drag remains available once the guard has elapsed; a latched flag caused
@@ -85,6 +99,16 @@ public final class Touchpad {
         tapToClick = enabled;
         scrollGuardMs = Math.max(0, Math.min(1000, guardMs));
         this.debug = debug;
+    }
+
+    /**
+     * Split a single-button clickpad into a left and a right click zone.
+     * Enabled: a press on the right half sends BTN_RIGHT. Disabled (the
+     * default): every press sends BTN_LEFT, so the pad behaves like a plain
+     * left button and a right click is made with a two-finger tap.
+     */
+    void setClickpadRightZone(boolean enabled) {
+        clickpadRightZone = enabled;
     }
 
     /** True when taps may be synthesized at this event time. */
@@ -184,6 +208,13 @@ public final class Touchpad {
     private float gestureScale = DEFAULT_GESTURE_SCALE;
 
     private float mouseAccelStrength = 1.0f; // 加速度强度，0.5 ~ 10.0
+    // The on-screen pad smooths single-finger motion; a physical pad grabbed in
+    // immersive mode disables it so its cursor response matches pointer capture.
+    private boolean motionSmoothingEnabled = true;
+    // Android 14+ hands a captured touchpad AXIS_RELATIVE_X/Y in its own raw
+    // units. A grabbed pad sees normalised view pixels, so it converts its
+    // motion deltas back to raw units to keep the same gain as pointer capture.
+    private boolean rawMotionDeltas = false;
 
     // 禁用双指捏合/张开与三指及以上的触摸转发手势（缩放等）。开启后这些
     // 手势被吞掉（不转发为触摸），双指滚动与双指右键点击不受影响。
@@ -263,6 +294,27 @@ public final class Touchpad {
         mouseAccelStrength = Math.max(0.5f, Math.min(10.0f, strength));
     }
 
+    /**
+     * Enable or disable the single-finger motion smoothing/dead-zone filter.
+     * The on-screen pad keeps it. A grabbed physical pad turns it off so the
+     * same finger movement produces the same cursor delta it does through
+     * Android pointer capture, which has no such filter.
+     */
+    void setMotionSmoothingEnabled(boolean enabled) {
+        motionSmoothingEnabled = enabled;
+        if (!enabled)
+            resetSmoothing();
+    }
+
+    /**
+     * Report motion deltas in the pad's raw units instead of normalised view
+     * pixels. Used by a grabbed physical pad on Android 14+, whose pointer
+     * capture path reports raw units too.
+     */
+    void setRawMotionDeltas(boolean raw) {
+        rawMotionDeltas = raw;
+    }
+
     /** Set the two-finger scroll distance per pixel of travel (0.05 ~ 5.0). */
     void setScrollSpeed(float speed) {
         scrollSpeed = Math.max(0.05f, Math.min(5.0f, speed));
@@ -305,7 +357,7 @@ public final class Touchpad {
     void cancel() {
         releaseForwardedTouches();
         if (isDraggingActive)
-            sendButton(0x110, false);
+            sendButton(BTN_LEFT, false);
         resetTouchpadState();
         resetSmoothing();
         lastTapTime = 0L;
@@ -314,20 +366,35 @@ public final class Touchpad {
     }
 
     /**
-     * Decide left vs right for a single-button (clickpad) physical press. The
-     * pressing finger is the slowest contact -- it is held still to click -- so
-     * each current contact is compared against the last position recognize()
-     * recorded (lastX1 for the primary finger, lastX2 for the second) and the one
-     * that travelled least wins. Left half of the pad => BTN_LEFT (0x110), right
-     * half => BTN_RIGHT (0x111).
+     * Decide left vs right for a single-button (clickpad) physical press.
+     *
+     * A press with two or more contacts is the physical-click counterpart of the
+     * two-finger tap and always sends BTN_RIGHT (0x111), regardless of the
+     * right-zone setting.
+     *
+     * With one contact, the pressing finger is the slowest contact -- it is held
+     * still to click -- so it is compared against the last position recognize()
+     * recorded and the one that travelled least wins. Left half of the pad =>
+     * BTN_LEFT (0x110), right half => BTN_RIGHT when
+     * {@link #setClickpadRightZone} is enabled; otherwise BTN_LEFT.
      *
      * Call on the ACTION_BUTTON_PRESS event. The press triggers cancel(), which
      * does not clear the baseline, so the prior positions are still live. Returns
      * BTN_LEFT when no baseline is available (a press with no contact on the pad).
      */
     int clickpadButton(MotionEvent event) {
-        if (!clickpadBaselineValid || event.getPointerCount() <= 0)
-            return 0x110; // BTN_LEFT
+        // Two-finger click: the press counterpart of the two-finger tap. This is
+        // independent of clickpadRightZone, which only splits one-finger presses.
+        if (event.getPointerCount() == 2) {
+            if (debug)
+                android.util.Log.d("AnlandTouchpad",
+                        "clickpad press with " + event.getPointerCount()
+                                + " contacts -> BTN_RIGHT");
+            return BTN_RIGHT;
+        }
+
+        if (!clickpadRightZone || !clickpadBaselineValid || event.getPointerCount() <= 0)
+            return BTN_LEFT;
 
         // A press that arrives after a single contact has already been held
         // long enough for long-press drag is intentional drag/left-click, not a
@@ -340,7 +407,7 @@ public final class Touchpad {
             if (debug)
                 android.util.Log.d("AnlandTouchpad",
                         "clickpad press during long hold -> BTN_LEFT");
-            return 0x110;
+            return BTN_LEFT;
         }
 
         int limit = Math.min(event.getPointerCount(), 2);
@@ -361,7 +428,7 @@ public final class Touchpad {
         }
         float curX = toOutputX(event.getX(slowestIndex));
         float mid = outputWidth > 0 ? outputWidth / 2f : curX;
-        return curX < mid ? 0x110 : 0x111; // BTN_LEFT / BTN_RIGHT
+        return curX < mid ? BTN_LEFT : BTN_RIGHT;
     }
 
     /** Map a pad (input-space) coordinate to the output space recognize() uses. */
@@ -490,7 +557,7 @@ public final class Touchpad {
      */
     private boolean declineGesture() {
         if (isDraggingActive)
-            sendButton(0x110, false);
+            sendButton(BTN_LEFT, false);
         isDraggingActive = false;
         isSingleTapCandidate = false;
         isTwoFingerTapCandidate = false;
@@ -634,7 +701,7 @@ public final class Touchpad {
                 isSingleTapCandidate = false;
                 isLongPressPossible = false;
                 if (currentState == STATE_DRAGGING) {
-                    sendButton(0x110, false);
+                    sendButton(BTN_LEFT, false);
                     isDraggingActive = false;
                 }
                 if (pointerCount == 2) {
@@ -681,7 +748,7 @@ public final class Touchpad {
                         isTwoFingerTapCandidate = false;
                         // No motion is emitted with the press: the cursor belongs to
                         // the host and is already where the drag should start.
-                        sendButton(0x110, true);
+                        sendButton(BTN_LEFT, true);
                         if (debug)
                             android.util.Log.d("AnlandTouchpad",
                                     "long-press drag down t=" + event.getEventTime());
@@ -698,12 +765,23 @@ public final class Touchpad {
                         isTwoFingerTapCandidate = false;
                     }
 
-                    float[] smoothed = applySmoothing(rawDx, rawDy);
-                    float smoothDx = smoothed[0];
-                    float smoothDy = smoothed[1];
+                    float motionDx = rawDx;
+                    float motionDy = rawDy;
+                    if (rawMotionDeltas && outputWidth > 0 && outputHeight > 0) {
+                        // Undo the normalisation applied by normalizeToOutput().
+                        motionDx *= inputRangeX / (float) outputWidth;
+                        motionDy *= inputRangeY / (float) outputHeight;
+                    }
+                    float smoothDx = motionDx;
+                    float smoothDy = motionDy;
+                    if (motionSmoothingEnabled) {
+                        float[] smoothed = applySmoothing(motionDx, motionDy);
+                        smoothDx = smoothed[0];
+                        smoothDy = smoothed[1];
+                    }
 
                     if (smoothDx != 0f || smoothDy != 0f) {
-                        // 计算移动距离（平滑后的欧式距离）
+                        // 计算移动距离（平滑后的欧式距离；物理触摸板关闭平滑时为原始距离）
                         float distance = (float) Math.hypot(smoothDx, smoothDy);
 
                         // 改进的加速度曲线：以 10px 为参考阈值，使小位移也能获得明显加速
@@ -775,7 +853,7 @@ public final class Touchpad {
                                 }
                                 if (Math.abs(avgDx)
                                         > Math.abs(avgDy) * AXIS_DOMINANCE_RATIO) {
-                                    sendScroll(1, avgDx * scale);
+                                    sendScroll(1, -avgDx * scale);
                                 }
                                 lastX1 = x1;
                                 lastY1 = y1;
@@ -818,7 +896,7 @@ public final class Touchpad {
                 boolean isQuickTap = duration < 300;
 
                 if (isDraggingActive) {
-                    sendButton(0x110, false);
+                    sendButton(BTN_LEFT, false);
                     isDraggingActive = false;
                     resetTouchpadState();
                     resetSmoothing();
@@ -841,15 +919,15 @@ public final class Touchpad {
                     if (synthesizeDoubleTap && gap < 300 && dist < touchSlop
                             && !isDoubleTapPending) {
                         isDoubleTapPending = true;
-                        sendButton(0x110, true);
-                        sendButton(0x110, false);
-                        sendButton(0x110, true);
-                        sendButton(0x110, false);
+                        sendButton(BTN_LEFT, true);
+                        sendButton(BTN_LEFT, false);
+                        sendButton(BTN_LEFT, true);
+                        sendButton(BTN_LEFT, false);
                         isDoubleTapPending = false;
                         lastTapTime = 0;
                     } else {
-                        sendButton(0x110, true);
-                        sendButton(0x110, false);
+                        sendButton(BTN_LEFT, true);
+                        sendButton(BTN_LEFT, false);
                         lastTapTime = event.getEventTime();
                         lastTapX = lastX1;
                         lastTapY = lastY1;
@@ -865,7 +943,7 @@ public final class Touchpad {
             }
             case MotionEvent.ACTION_CANCEL: {
                 if (isDraggingActive) {
-                    sendButton(0x110, false);
+                    sendButton(BTN_LEFT, false);
                     isDraggingActive = false;
                 }
                 resetTouchpadState();

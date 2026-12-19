@@ -71,6 +71,11 @@ static void load_window_api(void) { api_status = anw_api_load(&api); }
 static void on_fallback(void *userdata);
 
 static void on_exit_fallback(void *userdata);
+
+/* Fired once when the daemon's control socket dies: this consumer instance can
+ * no longer handshake with a respawned daemon, so MainActivity must tear the
+ * pipeline down and reconnect to the socket path. */
+static void on_control_lost(void *userdata);
 struct consumer_state {
     bool is_primary;
     struct consumer_state *direct_parent; /* UI joins this child before destroying the parent */
@@ -93,6 +98,11 @@ struct consumer_state {
     atomic_bool running;
     bool render_joinable;
     int render_stop_fd;
+    /* do_connect() attempts that failed back-to-back. After a few seconds of a
+     * daemon that cannot be reached, tell Java -- otherwise the render thread
+     * would spin forever on a dead socket path with no ctrl fd to report HUP. */
+    int connect_failures;
+    bool daemon_lost_reported;
 
     int buf_count;
     int dmabuf_fds[MAX_COLLECT_BUFS];
@@ -1278,6 +1288,11 @@ static int do_connect(struct consumer_state *s)
         LOGE("could not open display channel: %s", strerror(errno));
         return -1;
     }
+    /* Register immediately: the daemon can die between the handshake and the
+     * rest of this setup, and the callbacks must be able to report it. */
+    set_fallback_callback(ctx, on_fallback, s);
+    set_exit_fallback_callback(ctx, on_exit_fallback, s);
+    consumer_set_control_lost_callback(ctx, on_control_lost, s);
     if (set_screen_info(ctx, s->screen_w, s->screen_h,
                         s->dmabuf_infos[0].format, s->refresh_mhz) < 0 ||
         push_dmabufs(ctx, s->dmabuf_fds, s->dmabuf_infos, s->buf_count) < 0) {
@@ -1298,9 +1313,6 @@ static int do_connect(struct consumer_state *s)
         s->camera_svc.userdata = s;
         allocate_services(ctx, &s->camera_svc, 1);
     }
-
-    set_fallback_callback(ctx, on_fallback, s);
-    set_exit_fallback_callback(ctx, on_exit_fallback, s);
 
     pthread_mutex_lock(&s->input_lock);
     pthread_mutex_lock(&s->ctx_lock);
@@ -1339,6 +1351,38 @@ static void on_fallback(void *userdata)
     (*g_jvm)->DetachCurrentThread(g_jvm);
 }
 
+/* The daemon/broker accepted our connection once, but its control socket is now
+ * closed. Unlike a producer loss, this ctx cannot recover by waiting: a new
+ * producer may appear, but the handshake channel to the daemon is gone. Tell
+ * MainActivity to restart its native pipeline (and retry the daemon socket). */
+static void on_control_lost(void *userdata)
+{
+    struct consumer_state *s = userdata;
+    if (s->daemon_lost_reported)
+        return;
+    s->daemon_lost_reported = true;
+    LOGI("daemon unreachable or control channel lost");
+
+    if (!g_jvm || !s->activity_obj)
+        return;
+
+    JNIEnv *env = NULL;
+    bool attached = false;
+    if ((*g_jvm)->GetEnv(g_jvm, (void **)&env, JNI_VERSION_1_6) == JNI_EDETACHED) {
+        if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) == 0)
+            attached = true;
+    }
+    if (env) {
+        jmethodID mid = callback_method(env, s->activity_obj, "onControlLost", "()V");
+        if (mid) {
+            (*env)->CallVoidMethod(env, s->activity_obj, mid);
+            clear_jni_exception(env);
+        }
+    }
+    if (attached)
+        (*g_jvm)->DetachCurrentThread(g_jvm);
+}
+
 static void on_exit_fallback(void *userdata)
 {
     struct consumer_state *s = userdata;
@@ -1367,6 +1411,12 @@ static void on_exit_fallback(void *userdata)
     JNIEnv *env = NULL;
     if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) == JNI_OK) {
         set_clip_transport(env, s->clipboard_obj, epoch);
+        jmethodID method = callback_method(env, s->activity_obj,
+                                           "onDesktopReconnected", "()V");
+        if (method) {
+            (*env)->CallVoidMethod(env, s->activity_obj, method);
+            clear_jni_exception(env);
+        }
         (*g_jvm)->DetachCurrentThread(g_jvm);
     }
     start_event_thread(s);
@@ -1389,13 +1439,43 @@ static void *render_thread_func(void *arg)
             if (rc < 0) {
                 if (s->direct_parent)
                     break;
+                /* No ctrl fd exists on a failed connect, so the lib cannot report
+                 * HUP. After a few failed retries hand control to Java, which
+                 * shows the Anland page and probes the socket at a low rate
+                 * instead of spawning a root helper twice a second forever. */
+                if (++s->connect_failures >= 6)
+                    on_control_lost(s);
                 wait_for_render_fd(s, -1, 500);
                 continue;
             }
+            s->connect_failures = 0;
             reconnect = false;
         }
         if (!s->running)
             break;
+        if (!s->ctx) {
+            wait_for_render_fd(s, -1, 16);
+            continue;
+        }
+
+        /* While there is no producer, never touch the buffer queue: select_dmabuf()
+         * used to return 0 in fallback, so the old loop dequeued and re-queued the
+         * same stale buffers as fast as SurfaceFlinger would take them -- visible
+         * flicker between old frames and a pegged CPU. Just wait for the daemon to
+         * hand the next producer's session back, at ~60 Hz. */
+        if (consumer_is_fallback(s->ctx)) {
+            int rc = consumer_try_reconnect(s->ctx);
+            /* A concurrent input failure can re-enter fallback right after the
+             * up-transition; do not touch the buffer queue in that case. */
+            if (rc == 1 && consumer_is_fallback(s->ctx))
+                rc = 0;
+            if (rc != 1) {
+                /* -1: control channel gone; Java is tearing this instance down.
+                 * 0: still waiting for a producer. */
+                wait_for_render_fd(s, -1, rc < 0 ? 50 : 16);
+                continue;
+            }
+        }
 
         ANativeWindowBuffer *anb = NULL;
         int acqfence = -1;
@@ -1805,6 +1885,8 @@ static bool start_pipeline(JNIEnv *env, struct consumer_state *s, jobject surfac
     eventfd_t signal;
     while (eventfd_read(s->render_stop_fd, &signal) < 0 && errno == EINTR) {}
     s->running = true;
+    s->connect_failures = 0;
+    s->daemon_lost_reported = false;
     if (pthread_create(&s->render_thread, NULL, render_thread_func, s) != 0)
         goto fail;
     s->render_joinable = true;

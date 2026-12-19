@@ -116,8 +116,10 @@ final class ImmersiveMode implements InputGrabTransport.Listener {
         void onTouchscreenGrabChanged(boolean grabbed);
         /** A {@link Touchpad} wired to the host's cursor, for a grabbed physical pad. */
         Touchpad newGrabbedPad();
-        /** Raw relative counts and per-device speed measured at evdev sample time. */
-        void movePointerRelative(float dx, float dy, float speedCountsPerSecond);
+        /** Raw relative counts and per-device speed measured at evdev sample time.
+         *  The flag selects the touchpad or the mouse acceleration preference. */
+        void movePointerRelative(float dx, float dy, float speedCountsPerSecond,
+                                 boolean touchpad);
         void sendKey(int action, int evdev);
         void sendMouseButton(int button, boolean pressed);
         void sendMouseScroll(int axis, float value);
@@ -796,7 +798,15 @@ final class ImmersiveMode implements InputGrabTransport.Listener {
                 // into the next estimate instead of treating them as an idle gap.
                 d.relativePendingDistance += distance;
             }
-            host.movePointerRelative(d.relX, d.relY, d.relativeSpeed);
+            // A touchpad with a pad state machine already turns its absolute
+            // contacts into cursor motion (with the touchpad acceleration
+            // setting). Some pads also report REL_X/Y; passing those through as
+            // well would apply acceleration twice and make the same pad fly
+            // while immersive mode owns it. Use the REL path only as a fallback.
+            if (d.cls != InputGrab.CLASS_TOUCHPAD || d.pad == null) {
+                host.movePointerRelative(d.relX, d.relY, d.relativeSpeed,
+                        d.cls == InputGrab.CLASS_TOUCHPAD);
+            }
             d.relX = 0f;
             d.relY = 0f;
         }

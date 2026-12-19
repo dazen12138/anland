@@ -57,8 +57,13 @@ struct display_ctx {
 
     void (*fallback_cb)(void *);
     void (*exit_fallback_cb)(void *);
+    void (*control_lost_cb)(void *);
     void *fallback_userdata;
     void *exit_fallback_userdata;
+    void *control_lost_userdata;
+    /* The daemon's control socket never recovers once it reports HUP/ERR.
+     * Keep the notification sticky so a dead broker is reported exactly once. */
+    bool control_lost_notified;
 };
 
 static void shutdown_channel(display_ctx *ctx)
@@ -813,6 +818,74 @@ int set_exit_fallback_callback(display_ctx *ctx, void (*callback)(void *), void 
 {
     ctx->exit_fallback_cb = callback;
     ctx->exit_fallback_userdata = userdata;
+    return 0;
+}
+
+/* True when the control socket is closed/broken. The daemon holds the only
+ * other end, so HUP here means this ctx can never reconnect on its own. */
+static bool control_channel_dead(display_ctx *ctx)
+{
+    if (!ctx || ctx->ctrl_fd < 0)
+        return true;
+
+    struct pollfd pfd = { .fd = ctx->ctrl_fd, .events = POLLIN };
+    int ret = poll(&pfd, 1, 0);
+    if (ret < 0)
+        return errno != EINTR;
+    return (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0;
+}
+
+static void notify_control_lost(display_ctx *ctx)
+{
+    if (!ctx || ctx->control_lost_notified)
+        return;
+    ctx->control_lost_notified = true;
+    if (ctx->control_lost_cb)
+        ctx->control_lost_cb(ctx->control_lost_userdata);
+}
+
+int consumer_is_fallback(display_ctx *ctx)
+{
+    return !ctx || atomic_load_explicit(&ctx->state, memory_order_acquire) != ACTIVE;
+}
+
+/* Drive the fallback -> live transition and report a dead daemon control
+ * channel. Returns 1 when a producer session is active, 0 while waiting, and
+ * -1 when the control channel is gone (the callback fires once). */
+int consumer_try_reconnect(display_ctx *ctx)
+{
+    if (!ctx)
+        return -1;
+
+    int state = atomic_load_explicit(&ctx->state, memory_order_acquire);
+    if (state == ACTIVE)
+        return 1;
+    if (state == STOPPED) {
+        notify_control_lost(ctx);
+        return -1;
+    }
+    if (control_channel_dead(ctx)) {
+        notify_control_lost(ctx);
+        return -1;
+    }
+
+    int rc = prepare_channel(ctx);
+    state = atomic_load_explicit(&ctx->state, memory_order_acquire);
+    if (state == STOPPED || rc < 0) {
+        notify_control_lost(ctx);
+        return -1;
+    }
+    return rc == 1 ? 1 : 0;
+}
+
+int consumer_set_control_lost_callback(display_ctx *ctx,
+                                       void (*on_control_lost)(void *),
+                                       void *userdata)
+{
+    if (!ctx)
+        return -1;
+    ctx->control_lost_cb = on_control_lost;
+    ctx->control_lost_userdata = userdata;
     return 0;
 }
 
