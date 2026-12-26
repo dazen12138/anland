@@ -476,13 +476,4 @@
     <string name="projection_extend_stop">Stop extending</string>
     <string name="projection_extend_failed">Could not extend the KWin desktop to the selected display.</string>
     <string name="projection_open_desktop">Open Anland desktop</string>
-
-    <!-- Desktop connection status page -->
-    <string name="desktop_status_brand">ANLAND</string>
-    <string name="desktop_status_waiting_title">Desktop disconnected</string>
-    <string name="desktop_status_waiting_detail">Waiting for the desktop to reconnect…</string>
-    <string name="desktop_status_closed_title">Desktop closed</string>
-    <string name="desktop_status_closed_detail">The desktop has exited or is temporarily unavailable.\nIf the container is still running, check /run/display.sock.\nYou can reconnect or exit Anland.</string>
-    <string name="desktop_status_reconnect">Reconnect</string>
-    <string name="desktop_status_exit">Exit</string>
 </resources>

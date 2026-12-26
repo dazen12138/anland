@@ -73,8 +73,8 @@ static void on_fallback(void *userdata);
 static void on_exit_fallback(void *userdata);
 
 /* Fired once when the daemon's control socket dies: this consumer instance can
- * no longer handshake with a respawned daemon, so MainActivity must tear the
- * pipeline down and reconnect to the socket path. */
+ * no longer handshake with a respawned daemon, so MainActivity must close the
+ * display window. */
 static void on_control_lost(void *userdata);
 struct consumer_state {
     bool is_primary;
@@ -1354,7 +1354,7 @@ static void on_fallback(void *userdata)
 /* The daemon/broker accepted our connection once, but its control socket is now
  * closed. Unlike a producer loss, this ctx cannot recover by waiting: a new
  * producer may appear, but the handshake channel to the daemon is gone. Tell
- * MainActivity to restart its native pipeline (and retry the daemon socket). */
+ * MainActivity to close the display window. */
 static void on_control_lost(void *userdata)
 {
     struct consumer_state *s = userdata;
@@ -1411,12 +1411,6 @@ static void on_exit_fallback(void *userdata)
     JNIEnv *env = NULL;
     if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) == JNI_OK) {
         set_clip_transport(env, s->clipboard_obj, epoch);
-        jmethodID method = callback_method(env, s->activity_obj,
-                                           "onDesktopReconnected", "()V");
-        if (method) {
-            (*env)->CallVoidMethod(env, s->activity_obj, method);
-            clear_jni_exception(env);
-        }
         (*g_jvm)->DetachCurrentThread(g_jvm);
     }
     start_event_thread(s);
@@ -1441,8 +1435,8 @@ static void *render_thread_func(void *arg)
                     break;
                 /* No ctrl fd exists on a failed connect, so the lib cannot report
                  * HUP. After a few failed retries hand control to Java, which
-                 * shows the Anland page and probes the socket at a low rate
-                 * instead of spawning a root helper twice a second forever. */
+                 * closes the display window instead of spawning a root helper
+                 * twice a second forever. */
                 if (++s->connect_failures >= 6)
                     on_control_lost(s);
                 wait_for_render_fd(s, -1, 500);
